@@ -1,7 +1,10 @@
 package com.tomato.live.order.controller;
 
 import com.tomato.live.order.dto.CreateOrderRequest;
+import com.tomato.live.order.dto.OrderLifecycleResponse;
 import com.tomato.live.order.dto.OrderResponse;
+import com.tomato.live.order.dto.UpdateOrderStatusRequest;
+import com.tomato.live.order.service.OrderLifecycleService;
 import com.tomato.live.order.service.OrderService;
 
 import jakarta.validation.Valid;
@@ -11,6 +14,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.PatchMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -24,9 +29,14 @@ import java.util.UUID;
 public class OrderController {
 
     private final OrderService orderService;
+    private final OrderLifecycleService orderLifecycleService;
 
-    public OrderController(OrderService orderService) {
+    public OrderController(
+            OrderService orderService,
+            OrderLifecycleService orderLifecycleService
+    ) {
         this.orderService = orderService;
+        this.orderLifecycleService = orderLifecycleService;
     }
 
     @PostMapping
@@ -51,5 +61,37 @@ public class OrderController {
                         ? HttpStatus.CREATED
                         : HttpStatus.OK)
                 .body(result.order());
+    }
+
+    @PatchMapping("/{orderId}/status")
+    @PreAuthorize("hasRole('RESTAURANT')")
+    public ResponseEntity<OrderLifecycleResponse> updateStatus(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable UUID orderId,
+            @Valid @RequestBody UpdateOrderStatusRequest request
+    ) {
+        OrderLifecycleResponse response =
+                orderLifecycleService.updateRestaurantStatus(
+                        UUID.fromString(jwt.getSubject()),
+                        orderId,
+                        request.status()
+                );
+
+        return ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/{orderId}/cancel")
+    @PreAuthorize("hasRole('CUSTOMER')")
+    public ResponseEntity<OrderLifecycleResponse> cancelOrder(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable UUID orderId
+    ) {
+        OrderLifecycleResponse response =
+                orderLifecycleService.cancelCustomerOrder(
+                        UUID.fromString(jwt.getSubject()),
+                        orderId
+                );
+
+        return ResponseEntity.ok(response);
     }
 }

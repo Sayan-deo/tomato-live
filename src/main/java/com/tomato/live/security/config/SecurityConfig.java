@@ -2,6 +2,7 @@ package com.tomato.live.security.config;
 
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 
+import jakarta.servlet.DispatcherType;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -157,9 +158,11 @@ public class SecurityConfig {
             )
 
             .authorizeHttpRequests(auth -> auth
+                .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                 .requestMatchers(
                     "/api/auth/register",
                     "/api/auth/login",
+                    "/api/payments/webhook",
                     "/actuator/health"
                 ).permitAll()
                 .anyRequest().authenticated()
