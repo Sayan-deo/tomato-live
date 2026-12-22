@@ -4,7 +4,7 @@
 
 Tomato Live is a Java-based backend project designed around the operational requirements of a single-city food delivery platform handling a target volume of **50,000 orders per day**. Its core objective is to support reliable order processing and, as the platform develops, assign the nearest available rider when an order is ready while preventing duplicate assignments and rider-capacity violations.
 
-> **Project status:** Foundation, authentication, database migrations, menu-backed order creation, idempotency, and role-restriction tests are implemented. Payment confirmation, order lifecycle enforcement, rider dispatch, and live tracking remain planned implementation milestones. This README distinguishes completed functionality from planned functionality.
+> **Project status:** Stages 1–4 are implemented: authentication, menu-backed idempotent orders, signed payment webhooks, order lifecycle enforcement, rider location and availability, Redis GEO discovery, transactional outbox and RabbitMQ dispatch, rider offers and expiry, delivery pickup/completion, exactly-once capacity release, order history, and customer SSE tracking with ETA estimates. AI-assisted support, evaluator compatibility, load simulation, and deployment/documentation hardening remain outstanding. The 50,000-orders-per-day figure is a target, not a measured throughput claim.
 
 ---
 
@@ -18,6 +18,8 @@ Tomato Live is a Java-based backend project designed around the operational requ
 - [API Endpoints](#api-endpoints)
 - [Authentication and Authorization](#authentication-and-authorization)
 - [Order Creation and Idempotency](#order-creation-and-idempotency)
+- [Payments, Dispatch, and Delivery](#payments-dispatch-and-delivery)
+- [Live Tracking and ETA](#live-tracking-and-eta)
 - [Testing and Verification](#testing-and-verification)
 - [Local Development Setup](#local-development-setup)
 - [Configuration](#configuration)
@@ -60,6 +62,8 @@ These are the overall product goals. Not all of these capabilities have been imp
 | Schema migrations | Flyway |
 | Validation | Jakarta Bean Validation |
 | Local infrastructure | Docker Compose |
+| Cache and geospatial lookup | Redis 7 (GEO) |
+| Asynchronous messaging | RabbitMQ 4 |
 | Test database | H2 |
 | Integration testing | JUnit 5, Spring Boot Test, MockMvc |
 
@@ -140,13 +144,14 @@ The order writer is separated into its own Spring service and transaction bounda
 
 ### 2. Database schema and migrations
 
-Three Flyway migrations have been applied successfully:
+Four Flyway migrations have been applied successfully:
 
 | Migration | Description |
 |---|---|
 | `V1__initial_schema.sql` | Initial relational schema for users, customers, restaurants, riders, orders, order items, payments, payment events, rider locations, rider offers, deliveries, order events, and outbox events. |
 | `V2__add_menu_and_idempotency.sql` | Adds menu items, an order request hash, and an idempotency lookup index. |
 | `V3__link_order_items_to_menu.sql` | Adds the optional menu-item relationship to order items while preserving historical item-name and unit-price snapshots. |
+| `V4__delivery_tracking_indexes.sql` | Adds indexes supporting rider delivery lookup, order event history, assigned-rider lookup, and rider location recency queries. |
 
 The initial schema includes primary keys, foreign keys, uniqueness constraints, validation constraints, and indexes for the current domain model.
 
@@ -196,7 +201,7 @@ The endpoint currently:
 - Stores item-name and unit-price snapshots on order items.
 - Returns the created order representation.
 
-A newly created order currently has the initial status `PLACED` and payment status `PENDING`. Payment confirmation and subsequent lifecycle transitions are not yet implemented.
+A newly created order has the initial status `PLACED` and payment status `PENDING`. Payment confirmation and subsequent lifecycle transitions are implemented in the payment and order lifecycle modules.
 
 ### 5. Idempotent order creation
 
@@ -250,7 +255,7 @@ The current relational model includes the following tables:
 | `order_events` | Order event history. |
 | `outbox_events` | Events intended for reliable asynchronous publication. |
 
-The presence of a table in the schema does not mean its corresponding application workflow is complete. Payment processing, rider dispatch, delivery management, and outbox publishing remain future implementation work.
+The schema is backed by implemented workflows for payment processing, rider dispatch, delivery management, and transactional outbox publishing. AI support, evaluator tooling, and performance validation remain outstanding.
 
 ---
 
@@ -263,24 +268,28 @@ The presence of a table in the schema does not mean its corresponding applicatio
 | `POST` | `/api/auth/register` | Register a customer and return an access token. |
 | `POST` | `/api/auth/login` | Authenticate a customer and return an access token. |
 | `POST` | `/api/orders` | Create an idempotent, menu-backed order. |
+| `PATCH` | `/api/orders/{orderId}/status` | Restaurant advances an order through permitted acceptance and ready transitions. |
+| `POST` | `/api/orders/{orderId}/cancel` | Customer cancels an eligible unpaid order. |
+| `POST` | `/api/payments/webhook` | Verify and process signed payment-provider webhook events. |
+| `POST` | `/api/riders/{riderId}/location` | Ingest authenticated rider location updates. |
+| `PATCH` | `/api/riders/{riderId}/availability` | Set rider availability. |
+| `GET` | `/api/riders/nearby` | Find nearby eligible riders (restaurant/admin access). |
+| `GET` | `/api/riders/{riderId}/offers` | Retrieve outstanding rider offers. |
+| `POST` | `/api/riders/{riderId}/offers/{offerId}/accept` | Accept a rider assignment offer. |
+| `POST` | `/api/riders/{riderId}/offers/{offerId}/reject` | Reject a rider assignment offer. |
+| `POST` | `/api/riders/{riderId}/deliveries/{deliveryId}/pickup` | Confirm pickup of an assigned delivery. |
+| `POST` | `/api/riders/{riderId}/deliveries/{deliveryId}/complete` | Complete delivery and release reserved rider capacity exactly once. |
+| `GET` | `/api/orders/{orderId}/track` | Stream customer-authorized tracking updates using Server-Sent Events (SSE). |
 
 ### Planned
 
-The following endpoints are part of the target API contract and have not yet been completed:
-
 | Method | Endpoint | Intended purpose |
 |---|---|---|
-| `POST` | `/api/orders/{id}/status` | Update order status through validated lifecycle transitions. |
-| `POST` | `/api/riders/{id}/location` | Ingest rider location updates. |
-| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | Accept a rider assignment offer. |
-| `GET` | `/api/riders/{id}/offers` | Retrieve outstanding rider offers. |
-| `GET` | `/api/orders/{id}` | Retrieve order details. |
-| `GET` | `/api/orders/{id}/track` | Stream live order tracking updates using SSE or a documented WebSocket API. |
-| `POST` | `/api/payments/webhook` | Verify and process payment-provider webhook events. |
+| `GET` | `/api/orders/{id}` | Dedicated order detail endpoint, if not already exposed through the current order API. |
 | `POST` | `/api/support/ask` | Answer customer support questions using actual order data. |
 | `POST` | `/api/eval/actors` | Create test actors for evaluator scenarios, when enabled. |
 
-OpenAPI documentation at `/docs` is also planned.
+OpenAPI documentation at `/docs` is still planned. Confirm the live controller mappings before treating this table as an external API contract; endpoint names and HTTP methods must match the implementation exactly.
 
 ---
 
@@ -331,54 +340,69 @@ For a retry, the client must send the same idempotency key and the same logical 
 
 ---
 
+## Payments, Dispatch, and Delivery
+
+### Payment confirmation
+
+`POST /api/payments/webhook` verifies the provider signature using HMAC-SHA256 over the timestamp and raw request body, enforces timestamp tolerance, validates the amount against the order total, and records provider event IDs for idempotent processing. Payment success updates payment state transactionally; the restaurant must still advance the order through the permitted lifecycle.
+
+### Order lifecycle
+
+The implemented order progression is:
+
+```text
+PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED
+```
+
+Restaurant transitions are ownership-checked and payment-gated. Customer cancellation is restricted to eligible unpaid orders. Lifecycle changes are persisted to `order_events`.
+
+### Rider location, availability, and dispatch
+
+- Rider location updates are authenticated, ownership-checked, timestamp-validated, and persisted in PostgreSQL.
+- Redis GEO is used to find nearby riders in distance order; PostgreSQL is authoritative for online state, heartbeat freshness, and remaining capacity.
+- Riders without a fresh heartbeat are treated as unavailable after 60 seconds.
+- When an order becomes `READY`, an outbox event is published asynchronously through RabbitMQ.
+- Dispatch offers are reserved transactionally, have a 30-second acceptance window, and exclude riders already offered the same order.
+- Order and rider rows are locked during reservation to prevent duplicate assignment and capacity overflow.
+- Expired or rejected offers release reserved capacity and allow dispatch to try another candidate.
+
+### Delivery progression and capacity
+
+An accepted offer creates an assigned delivery and reserves rider capacity. Pickup changes delivery and order state to `PICKED_UP` without releasing capacity. Completion changes both to `DELIVERED` and decrements rider load once. Repeated completion requests are idempotent and do not decrement capacity again.
+
+## Live Tracking and ETA
+
+`GET /api/orders/{orderId}/track` provides an SSE stream to the owning customer. Tracking updates include order status, assigned rider, latest rider coordinates, destination coordinates, distance estimate, ETA estimate, and location timestamp where available.
+
+The current ETA is a simple Haversine straight-line distance estimate divided by a configurable average speed. It is not a road-route or traffic-aware ETA. The current emitter registry is in application memory and is suitable for a single application instance; multi-instance deployments need cross-instance event distribution (for example, Redis Pub/Sub) before claiming horizontally scaled live tracking.
+
 ## Testing and Verification
 
-The project currently has **15 integration and application tests**.
+The latest reported full-suite result after Stage 4 is **107 tests**.
 
-The verified test breakdown is:
+| Test environment | Tests run | Failures | Errors | Skipped | Result |
+|---|---:|---:|---:|---:|---|
+| H2 (`./mvnw clean test`) | 107 | 0 | 0 | 21 | BUILD SUCCESS |
+| PostgreSQL 16.16 + Redis 7 + RabbitMQ 4 (`./mvnw -Dspring.profiles.active=postgres-test test`) | 107 | 0 | 0 | 0 | BUILD SUCCESS |
 
-| Test class | Tests |
-|---|---:|
-| `OrderPersistenceIntegrationTest` | 1 |
-| `OrderCreationIntegrationTest` | 9 |
-| `TomatoLiveApplicationTests` | 1 |
-| `AuthIntegrationTest` | 4 |
-| **Total** | **15** |
+The Stage 4 delivery lifecycle integration suite contributes 16 tests covering pickup, completion, idempotency, concurrency, rollback when rider load is invalid, authorization, SSE tracking, location/ETA recalculation, and terminal stream closure.
 
-### Verified scenarios
+### Verified areas
 
-- Customer registration returns a JWT.
-- Duplicate email registration is rejected.
-- Valid login succeeds.
-- Invalid login credentials are rejected.
-- Order persistence and relationships work.
-- Order creation uses the database menu price.
-- Repeating a request with the same idempotency key returns the original order.
-- Reusing an idempotency key with a different payload is rejected.
-- Unavailable menu items are rejected.
-- Menu items belonging to another restaurant are rejected.
-- Unauthenticated order creation is rejected.
-- Restaurant accounts cannot create customer orders.
-- Rider accounts cannot create customer orders.
-- Concurrent requests with the same idempotency key result in one persisted order and the same returned order ID.
+- Authentication, role restrictions, and menu-backed idempotent order creation.
+- Signed payment webhook verification, timestamp tolerance, amount validation, and duplicate-event handling.
+- Order lifecycle transitions and payment-gated acceptance.
+- Rider location ingestion, freshness checks, availability, and Redis GEO lookup.
+- Transactional outbox publication and RabbitMQ dispatch consumption.
+- Nearest-first rider selection, offer expiry/rejection, reassignment, and concurrent reservation safety.
+- Delivery pickup and completion, with exactly-once rider capacity release.
+- Order event persistence and customer-authorized SSE tracking with ETA recalculation.
 
 ### Database verification
 
-The full suite has passed against:
+Flyway migrations V1 through V4 were reported successful in the PostgreSQL test database. A capacity invariant query found no riders with `current_load < 0` or `current_load > capacity` after the Stage 4 test run.
 
-- H2 using the default test profile.
-- PostgreSQL 16.16 using a dedicated `tomato_live_test` database.
-
-The PostgreSQL concurrency test exercised the unique constraint on `(customer_id, idempotency_key)`. One concurrent insert encountered SQLSTATE `23505`; the service recovered the already-created order. The test confirmed that only one order was persisted.
-
-Most recently reported result:
-
-```text
-Tests run: 15, Failures: 0, Errors: 0, Skipped: 0
-BUILD SUCCESS
-```
-
-This result applies to the implemented scope. It does not verify the planned payment, dispatch, or tracking workflows.
+These are test-suite results, not a production load test. They do not establish that the application can sustain 50,000 orders per day. That target still requires workload simulation, profiling, and capacity testing.
 
 ---
 
@@ -505,7 +529,7 @@ The test profile uses a dedicated PostgreSQL database named `tomato_live_test` w
 Ensure PostgreSQL is running and the dedicated test database exists. Configure the PostgreSQL test profile with the required database credentials and JWT secret, then run:
 
 ```bash
-./mvnw -Dspring.profiles.active=postgres-test clean test
+./mvnw -Dspring.profiles.active=postgres-test test
 ```
 
 To run only order creation tests:
@@ -528,11 +552,16 @@ src/
 ├── main/
 │   ├── java/com/tomato/live/
 │   │   ├── auth/
-│   │   ├── config/
 │   │   ├── customer/
+│   │   ├── delivery/
+│   │   ├── dispatch/
 │   │   ├── menu/
 │   │   ├── order/
+│   │   ├── payment/
 │   │   ├── restaurant/
+│   │   ├── rider/
+│   │   ├── security/
+│   │   ├── tracking/
 │   │   ├── user/
 │   │   └── TomatoLiveApplication.java
 │   └── resources/
@@ -554,72 +583,36 @@ This is a representative view of the main domain packages and migration layout. 
 
 ---
 
-## Planned Work
+## Remaining Work
 
-The remaining work is organized around correctness before additional infrastructure or optimization.
+The core order-to-delivery backend (Stages 1–4) is implemented and has passed the reported H2 and PostgreSQL + Redis + RabbitMQ integration suites. Remaining project milestones are:
 
-### 1. Payment confirmation
+### 1. AI-assisted support
 
-- Implement `POST /api/payments/webhook`.
-- Verify HMAC-SHA256 signatures against the raw request body.
-- Validate webhook timestamps.
-- Validate payment amount against the stored order total.
-- Process each provider event ID at most once.
-- Update payment and order records transactionally.
-- Test valid signatures, invalid signatures, duplicate events, stale timestamps, and amount mismatches.
+- Implement `POST /api/support/ask`.
+- Retrieve current order state from backend services/database before answering.
+- Never invent order status, rider location, or ETA.
+- Add tests for missing orders, ownership, stale data, and unsupported questions.
 
-### 2. Order lifecycle
+### 2. Evaluator compatibility
 
-Implement and enforce:
+- Implement `POST /api/eval/actors` behind an explicit environment flag.
+- Verify exact request/response field names, authentication tokens, webhook signing format, status codes, and all evaluator-required routes.
+- Run the evaluator contract scenarios end to end.
 
-```text
-PLACED
-  -> ACCEPTED
-  -> READY
-  -> PICKED_UP
-  -> DELIVERED
-```
+### 3. End-to-end and load testing
 
-Add cancellation rules and reject invalid transitions. An order must not be accepted or dispatched before payment succeeds.
+- Build the simulator for 200 orders and 100 moving riders.
+- Exercise dispatch contention, offer timeouts, rider capacity, payment retries, and location updates.
+- Measure throughput, latency, queue depth, database contention, and resource usage.
+- Validate the 50,000-orders-per-day design target rather than assuming it from the technology choices.
 
-### 3. Rider location and availability
+### 4. Deployment and project documentation
 
-- Implement rider location ingestion.
-- Store and query recent rider locations efficiently.
-- Treat riders with no location update for 60 seconds as offline.
-- Evaluate Redis GEO or an equivalent location-query approach.
-
-### 4. Asynchronous dispatch
-
-- Publish dispatch work when an order becomes ready.
-- Use an outbox-backed event flow or another reliable asynchronous mechanism.
-- Find the nearest eligible rider within the configured radius.
-- Offer an order to a rider with a 30-second acceptance window.
-- Retry with another eligible rider when an offer expires.
-- Enforce one active assignment per order.
-- Enforce rider capacity under concurrent dispatch attempts.
-
-### 5. Live tracking and ETA
-
-- Implement an SSE or WebSocket tracking endpoint.
-- Stream rider location updates to customers.
-- Calculate and refresh estimated arrival times.
-
-### 6. AI-assisted support
-
-- Implement `/api/support/ask`.
-- Answer order-status and delay questions using actual order records.
-- Use backend tool calls to retrieve order data.
-- Do not invent order status or delivery estimates.
-- Classify delay reasons for operational analysis.
-
-### 7. Evaluation and operational hardening
-
-- Add the evaluator actor endpoint behind an environment flag.
-- Publish OpenAPI documentation at `/docs`.
-- Add dispatch race-condition integration tests.
-- Build a simulator for 200 orders and 100 moving riders.
-- Add deployment and operational documentation.
+- Add OpenAPI documentation at `/docs`.
+- Document environment variables, startup dependencies, migrations, operational checks, and failure recovery.
+- Prepare a reproducible deployment configuration and deployment guide.
+- Review logging, metrics, health checks, secrets, rate limits, and multi-instance tracking distribution.
 
 ---
 
@@ -644,19 +637,23 @@ The target of 50,000 orders per day is a design requirement, not a measured perf
 | Area | Status |
 |---|---|
 | Spring Boot and Java foundation | Implemented |
-| PostgreSQL and Docker Compose | Implemented |
-| Flyway migrations | Implemented |
-| JWT authentication | Implemented |
-| Role-based authorization | Implemented and tested for order creation |
-| Menu-backed order creation | Implemented |
-| Idempotency and concurrent order creation | Implemented and tested on PostgreSQL |
-| Payment webhook | Planned |
-| Order lifecycle enforcement | Planned |
-| Rider location ingestion | Planned |
-| Asynchronous rider dispatch | Planned |
-| Live tracking and ETA | Planned |
-| AI-assisted support | Planned |
-| OpenAPI documentation | Planned |
+| PostgreSQL, Docker Compose, and Flyway V1–V4 | Implemented and tested |
+| JWT authentication and role-based authorization | Implemented |
+| Menu-backed order creation and idempotency | Implemented and tested |
+| Signed payment webhook | Implemented and tested |
+| Order lifecycle and cancellation rules | Implemented and tested |
+| Rider location ingestion and availability | Implemented and tested |
+| Redis GEO rider discovery | Implemented and tested |
+| Transactional outbox and RabbitMQ dispatch | Implemented and tested |
+| Rider offers, expiry, reassignment, and concurrency controls | Implemented and tested |
+| Delivery pickup/completion and exactly-once capacity release | Implemented and tested |
+| Customer SSE tracking and ETA estimate | Implemented and tested |
+| AI-assisted support | Remaining |
+| Evaluator actor endpoint and contract verification | Remaining |
+| Load simulation and 50,000-orders/day validation | Remaining |
+| OpenAPI, deployment, and final documentation | Remaining |
+
+**Latest reported verification:** H2 107 tests (21 skipped, zero failures/errors); PostgreSQL 16.16 + Redis 7 + RabbitMQ 4: 107 tests (zero skipped, failures, or errors). These results reflect the developer-reported test runs and should be refreshed whenever the code changes.
 
 ---
 
