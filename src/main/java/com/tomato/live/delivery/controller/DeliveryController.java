@@ -6,11 +6,13 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -22,6 +24,16 @@ public class DeliveryController {
 
     public DeliveryController(DeliveryLifecycleService deliveryLifecycleService) {
         this.deliveryLifecycleService = deliveryLifecycleService;
+    }
+
+    @GetMapping
+    public ResponseEntity<List<DeliveryActionResponse>> listDeliveries(
+            @PathVariable UUID riderId,
+            @AuthenticationPrincipal Jwt jwt) {
+
+        return ResponseEntity.ok(
+                deliveryLifecycleService.listDeliveries(
+                        UUID.fromString(jwt.getSubject()), riderId));
     }
 
     @PostMapping("/{deliveryId}/pickup")

@@ -2,6 +2,8 @@ package com.tomato.live.dispatch;
 
 import com.tomato.live.dispatch.service.RiderOfferReservationService;
 import com.tomato.live.dispatch.service.RiderOfferReservationService.OfferReservation;
+import com.tomato.live.dispatch.service.RiderOfferReservationService.ReservationOutcome;
+import com.tomato.live.dispatch.service.RiderOfferReservationService.ReservationResult;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -13,7 +15,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -23,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @SpringBootTest
@@ -40,11 +42,12 @@ class RiderOfferReservationIntegrationTest {
         UUID riderId = createRider(true, 2, 0, Instant.now());
 
         Instant before = Instant.now();
-        Optional<OfferReservation> result = reservationService.reserve(orderId, riderId);
+        ReservationResult result = reservationService.reserve(orderId, riderId);
         Instant after = Instant.now();
 
-        assertTrue(result.isPresent());
-        OfferReservation reservation = result.get();
+        assertEquals(ReservationOutcome.RESERVED, result.outcome());
+        OfferReservation reservation = result.reservation();
+        assertNotNull(reservation);
         assertEquals(orderId, reservation.orderId());
         assertEquals(riderId, reservation.riderId());
         assertNotNull(reservation.offerId());
@@ -71,9 +74,10 @@ class RiderOfferReservationIntegrationTest {
         UUID orderId = createOrder("PLACED", "SUCCEEDED", null);
         UUID riderId = createRider(true, 2, 0, Instant.now());
 
-        Optional<OfferReservation> result = reservationService.reserve(orderId, riderId);
+        ReservationResult result = reservationService.reserve(orderId, riderId);
 
-        assertTrue(result.isEmpty());
+        assertEquals(ReservationOutcome.ORDER_NOT_ELIGIBLE, result.outcome());
+        assertNull(result.reservation());
         assertEquals(0, fetchRiderLoad(riderId));
         assertEquals(0, countOffersForOrder(orderId));
     }
@@ -83,11 +87,39 @@ class RiderOfferReservationIntegrationTest {
         UUID orderId = createOrder("READY", "PENDING", null);
         UUID riderId = createRider(true, 2, 0, Instant.now());
 
-        Optional<OfferReservation> result = reservationService.reserve(orderId, riderId);
+        ReservationResult result = reservationService.reserve(orderId, riderId);
 
-        assertTrue(result.isEmpty());
+        assertEquals(ReservationOutcome.ORDER_NOT_ELIGIBLE, result.outcome());
+        assertNull(result.reservation());
         assertEquals(0, fetchRiderLoad(riderId));
         assertEquals(0, countOffersForOrder(orderId));
+    }
+
+    @Test
+    void doesNotReserveForAlreadyAssignedOrder() {
+        UUID assignedRiderId = createRider(true, 2, 1, Instant.now());
+        UUID orderId = createOrder("READY", "SUCCEEDED", assignedRiderId);
+        UUID otherRiderId = createRider(true, 2, 0, Instant.now());
+
+        ReservationResult result = reservationService.reserve(orderId, otherRiderId);
+
+        assertEquals(ReservationOutcome.ORDER_ALREADY_ASSIGNED, result.outcome());
+        assertNull(result.reservation());
+        assertEquals(0, fetchRiderLoad(otherRiderId));
+        assertEquals(0, countOffersForOrder(orderId));
+    }
+
+    @Test
+    void returnsNotFoundOutcomesForMissingOrderOrRider() {
+        UUID riderId = createRider(true, 2, 0, Instant.now());
+        ReservationResult missingOrder = reservationService.reserve(UUID.randomUUID(), riderId);
+        assertEquals(ReservationOutcome.ORDER_NOT_FOUND, missingOrder.outcome());
+        assertNull(missingOrder.reservation());
+
+        UUID orderId = createOrder("READY", "SUCCEEDED", null);
+        ReservationResult missingRider = reservationService.reserve(orderId, UUID.randomUUID());
+        assertEquals(ReservationOutcome.RIDER_NOT_FOUND, missingRider.outcome());
+        assertNull(missingRider.reservation());
     }
 
     @Test
@@ -95,9 +127,10 @@ class RiderOfferReservationIntegrationTest {
         UUID orderId = createOrder("READY", "SUCCEEDED", null);
         UUID riderId = createRider(false, 2, 0, Instant.now());
 
-        Optional<OfferReservation> result = reservationService.reserve(orderId, riderId);
+        ReservationResult result = reservationService.reserve(orderId, riderId);
 
-        assertTrue(result.isEmpty());
+        assertEquals(ReservationOutcome.RIDER_UNAVAILABLE, result.outcome());
+        assertNull(result.reservation());
         assertEquals(0, fetchRiderLoad(riderId));
         assertEquals(0, countOffersForOrder(orderId));
     }
@@ -107,9 +140,10 @@ class RiderOfferReservationIntegrationTest {
         UUID orderId = createOrder("READY", "SUCCEEDED", null);
         UUID riderId = createRider(true, 2, 0, Instant.now().minusSeconds(90));
 
-        Optional<OfferReservation> result = reservationService.reserve(orderId, riderId);
+        ReservationResult result = reservationService.reserve(orderId, riderId);
 
-        assertTrue(result.isEmpty());
+        assertEquals(ReservationOutcome.RIDER_UNAVAILABLE, result.outcome());
+        assertNull(result.reservation());
         assertEquals(0, fetchRiderLoad(riderId));
         assertEquals(0, countOffersForOrder(orderId));
     }
@@ -119,9 +153,10 @@ class RiderOfferReservationIntegrationTest {
         UUID orderId = createOrder("READY", "SUCCEEDED", null);
         UUID riderId = createRider(true, 2, 2, Instant.now());
 
-        Optional<OfferReservation> result = reservationService.reserve(orderId, riderId);
+        ReservationResult result = reservationService.reserve(orderId, riderId);
 
-        assertTrue(result.isEmpty());
+        assertEquals(ReservationOutcome.RIDER_UNAVAILABLE, result.outcome());
+        assertNull(result.reservation());
         assertEquals(2, fetchRiderLoad(riderId));
         assertEquals(0, countOffersForOrder(orderId));
     }
@@ -132,11 +167,12 @@ class RiderOfferReservationIntegrationTest {
         UUID firstRiderId = createRider(true, 2, 0, Instant.now());
         UUID secondRiderId = createRider(true, 2, 0, Instant.now());
 
-        Optional<OfferReservation> first = reservationService.reserve(orderId, firstRiderId);
-        assertTrue(first.isPresent());
+        ReservationResult first = reservationService.reserve(orderId, firstRiderId);
+        assertEquals(ReservationOutcome.RESERVED, first.outcome());
 
-        Optional<OfferReservation> second = reservationService.reserve(orderId, secondRiderId);
-        assertTrue(second.isEmpty());
+        ReservationResult second = reservationService.reserve(orderId, secondRiderId);
+        assertEquals(ReservationOutcome.PENDING_OFFER_EXISTS, second.outcome());
+        assertNull(second.reservation());
 
         assertEquals(1, fetchRiderLoad(firstRiderId));
         assertEquals(0, fetchRiderLoad(secondRiderId));
@@ -159,9 +195,10 @@ class RiderOfferReservationIntegrationTest {
                 Timestamp.from(Instant.now().minusSeconds(10))
         );
 
-        Optional<OfferReservation> result = reservationService.reserve(orderId, riderId);
+        ReservationResult result = reservationService.reserve(orderId, riderId);
 
-        assertTrue(result.isEmpty());
+        assertEquals(ReservationOutcome.RIDER_ALREADY_OFFERED, result.outcome());
+        assertNull(result.reservation());
         assertEquals(0, fetchRiderLoad(riderId));
         assertEquals(1, countOffersForOrder(orderId));
     }
@@ -178,12 +215,12 @@ class RiderOfferReservationIntegrationTest {
         ExecutorService executor = Executors.newFixedThreadPool(2);
 
         try {
-            Future<Optional<OfferReservation>> f1 = executor.submit(() -> {
+            Future<ReservationResult> f1 = executor.submit(() -> {
                 ready.countDown();
                 start.await(5, TimeUnit.SECONDS);
                 return reservationService.reserve(orderOne, riderId);
             });
-            Future<Optional<OfferReservation>> f2 = executor.submit(() -> {
+            Future<ReservationResult> f2 = executor.submit(() -> {
                 ready.countDown();
                 start.await(5, TimeUnit.SECONDS);
                 return reservationService.reserve(orderTwo, riderId);
@@ -192,11 +229,21 @@ class RiderOfferReservationIntegrationTest {
             assertTrue(ready.await(5, TimeUnit.SECONDS));
             start.countDown();
 
-            Optional<OfferReservation> r1 = f1.get(10, TimeUnit.SECONDS);
-            Optional<OfferReservation> r2 = f2.get(10, TimeUnit.SECONDS);
+            ReservationResult r1 = f1.get(10, TimeUnit.SECONDS);
+            ReservationResult r2 = f2.get(10, TimeUnit.SECONDS);
 
-            long successes = (r1.isPresent() ? 1 : 0) + (r2.isPresent() ? 1 : 0);
+            long successes = (r1.isReserved() ? 1 : 0) + (r2.isReserved() ? 1 : 0);
             assertEquals(1, successes, "Exactly one order must win the rider's final capacity slot");
+            assertTrue(
+                    r1.outcome() == ReservationOutcome.RESERVED
+                            || r1.outcome() == ReservationOutcome.RIDER_UNAVAILABLE,
+                    "Unexpected outcome for r1: " + r1.outcome()
+            );
+            assertTrue(
+                    r2.outcome() == ReservationOutcome.RESERVED
+                            || r2.outcome() == ReservationOutcome.RIDER_UNAVAILABLE,
+                    "Unexpected outcome for r2: " + r2.outcome()
+            );
             assertEquals(2, fetchRiderLoad(riderId), "Rider load must reach capacity and never exceed it");
 
             Integer offersForRider = jdbcTemplate.queryForObject(

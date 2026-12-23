@@ -141,7 +141,8 @@ public class SecurityConfig {
             Converter<Jwt, ? extends AbstractAuthenticationToken>
                     jwtAuthenticationConverter,
             AuthenticationEntryPoint authenticationEntryPoint,
-            AccessDeniedHandler accessDeniedHandler) throws Exception {
+            AccessDeniedHandler accessDeniedHandler,
+            @Value("${eval.api.enabled:false}") boolean evalApiEnabled) throws Exception {
 
         http
             .csrf(AbstractHttpConfigurer::disable)
@@ -157,16 +158,19 @@ public class SecurityConfig {
                 .accessDeniedHandler(accessDeniedHandler)
             )
 
-            .authorizeHttpRequests(auth -> auth
-                .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
-                .requestMatchers(
-                    "/api/auth/register",
-                    "/api/auth/login",
-                    "/api/payments/webhook",
-                    "/actuator/health"
-                ).permitAll()
-                .anyRequest().authenticated()
-            )
+            .authorizeHttpRequests(auth -> {
+                auth.dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
+                    .requestMatchers(
+                        "/api/auth/register",
+                        "/api/auth/login",
+                        "/api/payments/webhook",
+                        "/actuator/health"
+                    ).permitAll();
+                if (evalApiEnabled) {
+                    auth.requestMatchers("/api/eval/**").permitAll();
+                }
+                auth.anyRequest().authenticated();
+            })
 
             .oauth2ResourceServer(oauth2 -> oauth2
                 .jwt(jwt -> jwt

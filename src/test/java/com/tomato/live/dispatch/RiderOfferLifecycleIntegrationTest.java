@@ -6,6 +6,8 @@ import com.tomato.live.dispatch.service.DispatchService;
 import com.tomato.live.dispatch.service.DispatchService.DispatchResult;
 import com.tomato.live.dispatch.service.RiderOfferReservationService;
 import com.tomato.live.dispatch.service.RiderOfferReservationService.OfferReservation;
+import com.tomato.live.dispatch.service.RiderOfferReservationService.ReservationOutcome;
+import com.tomato.live.dispatch.service.RiderOfferReservationService.ReservationResult;
 import com.tomato.live.dispatch.service.RiderOfferService;
 import com.tomato.live.rider.service.RiderGeoService;
 import com.tomato.live.security.jwt.JwtService;
@@ -90,7 +92,7 @@ class RiderOfferLifecycleIntegrationTest {
     void riderListsPendingOffersAndAcceptsValidPendingOffer() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
 
         mockMvc.perform(
                 get("/api/riders/{riderId}/offers", rider.riderId())
@@ -120,7 +122,7 @@ class RiderOfferLifecycleIntegrationTest {
     void riderAcceptsSameOfferTwiceIsIdempotentWithOneDeliveryAndNoExtraLoad() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
 
         mockMvc.perform(
                 post("/api/riders/{riderId}/offers/{offerId}/accept", rider.riderId(), offer.offerId())
@@ -147,7 +149,7 @@ class RiderOfferLifecycleIntegrationTest {
     void riderRejectsPendingOfferAndReleasesCapacityOnce() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
         assertEquals(1, fetchRiderLoad(rider.riderId()));
 
         mockMvc.perform(
@@ -168,7 +170,7 @@ class RiderOfferLifecycleIntegrationTest {
     void riderRejectsSameOfferTwiceLeavesLoadUnchangedOnSecondRequest() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 1, Instant.now()); // starts with 1 existing delivery
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
         assertEquals(2, fetchRiderLoad(rider.riderId()));
 
         mockMvc.perform(
@@ -197,7 +199,7 @@ class RiderOfferLifecycleIntegrationTest {
     void offerExpiresAndReleasesCapacityOnce() {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
         assertEquals(1, fetchRiderLoad(rider.riderId()));
 
         setOfferExpiresAt(offer.offerId(), Instant.now().minusSeconds(10));
@@ -215,7 +217,7 @@ class RiderOfferLifecycleIntegrationTest {
     void expirySchedulerRunningTwiceDoesNotDoubleDecrement() {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 1, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
         assertEquals(2, fetchRiderLoad(rider.riderId()));
 
         // Oldest timestamp ensures deterministic selection in LIMIT 100
@@ -234,7 +236,7 @@ class RiderOfferLifecycleIntegrationTest {
     void riderAcceptingExpiredOfferReturnsConflictAndReleasesCapacity() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
         setOfferExpiresAt(offer.offerId(), Instant.now().minusSeconds(5));
 
         mockMvc.perform(
@@ -255,7 +257,7 @@ class RiderOfferLifecycleIntegrationTest {
     void riderRejectingExpiredOfferReturnsConflictAndReleasesCapacity() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
         setOfferExpiresAt(offer.offerId(), Instant.now().minusSeconds(5));
 
         mockMvc.perform(
@@ -275,7 +277,7 @@ class RiderOfferLifecycleIntegrationTest {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor ownerRider = createRider(true, 2, 0, Instant.now());
         RiderActor otherRider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, ownerRider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, ownerRider.riderId());
 
         // Other rider calls with owner's riderId path
         mockMvc.perform(
@@ -298,7 +300,7 @@ class RiderOfferLifecycleIntegrationTest {
     void customerAttemptingAcceptanceReturnsForbidden() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
 
         String customerToken = jwtService.generateAccessToken(
                 UUID.randomUUID(),
@@ -318,7 +320,7 @@ class RiderOfferLifecycleIntegrationTest {
     void rejectingAlreadyAcceptedOfferReturnsConflict() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
 
         mockMvc.perform(
                 post("/api/riders/{riderId}/offers/{offerId}/accept", rider.riderId(), offer.offerId())
@@ -341,7 +343,7 @@ class RiderOfferLifecycleIntegrationTest {
         RiderActor assignedRider = createRider(true, 2, 1, Instant.now());
         RiderActor pendingRider = createRider(true, 2, 0, Instant.now());
 
-        OfferReservation pendingOffer = reservationService.reserve(orderId, pendingRider.riderId()).orElseThrow();
+        OfferReservation pendingOffer = reserveOffer(orderId, pendingRider.riderId());
         assertEquals(1, fetchRiderLoad(pendingRider.riderId()));
 
         // Simulate order already assigned to another rider
@@ -371,7 +373,7 @@ class RiderOfferLifecycleIntegrationTest {
     void twoConcurrentAcceptanceRequestsCreateExactlyOneDelivery() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
 
         CountDownLatch ready = new CountDownLatch(2);
         CountDownLatch start = new CountDownLatch(1);
@@ -413,7 +415,7 @@ class RiderOfferLifecycleIntegrationTest {
     void acceptanceRacingWithExpiryProducesExactlyOneTerminalTransition() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
 
         // Set deadline right at current instant so accept and expire genuinely race
         setOfferExpiresAt(offer.offerId(), Instant.now().plusMillis(5));
@@ -466,7 +468,7 @@ class RiderOfferLifecycleIntegrationTest {
     void rejectionRacingWithExpiryReleasesCapacityExactlyOnce() throws Exception {
         UUID orderId = createReadyPaidOrder(26.9124, 75.7873);
         RiderActor rider = createRider(true, 2, 0, Instant.now());
-        OfferReservation offer = reservationService.reserve(orderId, rider.riderId()).orElseThrow();
+        OfferReservation offer = reserveOffer(orderId, rider.riderId());
         setOfferExpiresAt(offer.offerId(), Instant.now().minusMillis(1));
 
         CountDownLatch ready = new CountDownLatch(2);
@@ -783,6 +785,12 @@ class RiderOfferLifecycleIntegrationTest {
                 orderId
         );
         return count != null ? count : -1;
+    }
+
+    private OfferReservation reserveOffer(UUID orderId, UUID riderId) {
+        ReservationResult result = reservationService.reserve(orderId, riderId);
+        assertEquals(ReservationOutcome.RESERVED, result.outcome());
+        return result.reservation();
     }
 
     private int countAllOffersForOrder(UUID orderId) {

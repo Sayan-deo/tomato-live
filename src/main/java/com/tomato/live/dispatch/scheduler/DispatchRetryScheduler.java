@@ -54,6 +54,7 @@ public class DispatchRetryScheduler {
 
     public void retryUnassignedOrders() {
 
+        long startNanos = System.nanoTime();
         List<UUID> orderIds = jdbcTemplate.query(
                 """
                 SELECT o.id
@@ -75,12 +76,18 @@ public class DispatchRetryScheduler {
                 batchSize
         );
 
+        if (orderIds.isEmpty()) {
+            return;
+        }
+
+        int offersCreated = 0;
         for (UUID orderId : orderIds) {
             try {
                 DispatchService.DispatchResult result =
                         dispatchService.dispatch(orderId);
 
                 if (result == DispatchService.DispatchResult.OFFER_CREATED) {
+                    offersCreated++;
                     log.info(
                             "Retry dispatch successfully created an offer "
                                     + "for order {}",
@@ -96,5 +103,13 @@ public class DispatchRetryScheduler {
                 );
             }
         }
+
+        long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        log.info(
+                "Retry dispatch batch completed: candidates={}, offersCreated={}, durationMs={}",
+                orderIds.size(),
+                offersCreated,
+                durationMs
+        );
     }
 }

@@ -10,6 +10,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 @Service
@@ -19,6 +20,55 @@ public class DeliveryLifecycleService {
 
     public DeliveryLifecycleService(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
+    }
+
+    @Transactional(readOnly = true)
+    public List<DeliveryActionResponse> listDeliveries(UUID riderUserId, UUID riderId) {
+        Boolean owned = jdbcTemplate.queryForObject(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                      FROM riders
+                     WHERE id = ?
+                       AND user_id = ?
+                )
+                """,
+                Boolean.class,
+                riderId,
+                riderUserId
+        );
+        if (!Boolean.TRUE.equals(owned)) {
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN, "You do not own this rider account");
+        }
+
+        return jdbcTemplate.query(
+                """
+                SELECT d.id, d.order_id, d.rider_id, d.status AS delivery_status,
+                       o.status AS order_status, d.assigned_at, d.picked_up_at, d.delivered_at
+                  FROM deliveries d
+                  JOIN orders o ON o.id = d.order_id
+                 WHERE d.rider_id = ?
+                 ORDER BY d.assigned_at DESC
+                """,
+                (rs, rowNum) -> {
+                    Timestamp delivered = rs.getTimestamp("delivered_at");
+                    Timestamp pickedUp = rs.getTimestamp("picked_up_at");
+                    Timestamp assigned = rs.getTimestamp("assigned_at");
+                    Timestamp actionTs = delivered != null ? delivered
+                            : (pickedUp != null ? pickedUp : assigned);
+                    return new DeliveryActionResponse(
+                            rs.getObject("id", UUID.class),
+                            rs.getObject("order_id", UUID.class),
+                            rs.getObject("rider_id", UUID.class),
+                            rs.getString("delivery_status"),
+                            rs.getString("order_status"),
+                            actionTs == null ? null : actionTs.toInstant(),
+                            false
+                    );
+                },
+                riderId
+        );
     }
 
     @Transactional

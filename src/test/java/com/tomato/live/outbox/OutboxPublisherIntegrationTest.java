@@ -5,6 +5,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessagePostProcessor;
 import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
@@ -218,6 +219,7 @@ class OutboxPublisherIntegrationTest {
                     String exchange,
                     String routingKey,
                     Object object,
+                    MessagePostProcessor messagePostProcessor,
                     CorrelationData correlationData
             ) {
                 firstClaimedAndPaused.countDown();
@@ -230,7 +232,7 @@ class OutboxPublisherIntegrationTest {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(interrupted);
                 }
-                super.convertAndSend(exchange, routingKey, object, correlationData);
+                super.convertAndSend(exchange, routingKey, object, messagePostProcessor, correlationData);
             }
         };
         pausingTemplate.setMandatory(true);

@@ -19,10 +19,12 @@ public class OutboxPublisher {
     private static final Logger log =
             LoggerFactory.getLogger(OutboxPublisher.class);
 
+    private static final String PUBLISH_STARTED_HEADER =
+            "x-tomato-publish-started-at";
+
     private final JdbcTemplate jdbcTemplate;
     private final RabbitTemplate rabbitTemplate;
     private final TransactionTemplate transactionTemplate;
-
     private final String exchange;
     private final String routingKey;
     private final int batchSize;
@@ -45,8 +47,11 @@ public class OutboxPublisher {
 
     public void publishPendingEvents() {
 
+        long batchStartedNanos = System.nanoTime();
+
         try {
             transactionTemplate.executeWithoutResult(status -> {
+
                 List<OutboxMessage> messages = jdbcTemplate.query(
                         """
                         SELECT id, payload
@@ -63,8 +68,12 @@ public class OutboxPublisher {
                         batchSize
                 );
 
+                int publishedCount = 0;
+
                 for (OutboxMessage message : messages) {
-                    publishAndConfirm(message);
+
+                    long confirmDurationMs =
+                            publishAndConfirm(message);
 
                     jdbcTemplate.update(
                             """
@@ -75,30 +84,75 @@ public class OutboxPublisher {
                             """,
                             message.id()
                     );
+
+                    publishedCount++;
+
+                    log.debug(
+                            "Outbox message confirmed: eventId={}, "
+                                    + "confirmDurationMs={}",
+                            message.id(),
+                            confirmDurationMs
+                    );
+                }
+
+                long batchDurationMs = TimeUnit.NANOSECONDS.toMillis(
+                        System.nanoTime() - batchStartedNanos
+                );
+
+                if (!messages.isEmpty()) {
+                    log.info(
+                            "Outbox batch completed: selected={}, "
+                                    + "published={}, batchDurationMs={}",
+                            messages.size(),
+                            publishedCount,
+                            batchDurationMs
+                    );
                 }
             });
+
         } catch (Exception exception) {
-            // Transaction rolls back. Events remain unpublished
-            // and will be retried by the next scheduled execution.
-            log.warn("Outbox publishing failed: {}", exception.getMessage());
+
+            long durationMs = TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - batchStartedNanos
+            );
+
+            log.warn(
+                    "Outbox publishing failed after {}ms: {}",
+                    durationMs,
+                    exception.getMessage(),
+                    exception
+            );
         }
     }
 
-    private void publishAndConfirm(OutboxMessage message) {
+    private long publishAndConfirm(OutboxMessage message) {
 
         CorrelationData correlationData =
                 new CorrelationData(message.id().toString());
+
+        long publishStartedAtEpochMs = System.currentTimeMillis();
+        long confirmStartedNanos = System.nanoTime();
 
         rabbitTemplate.convertAndSend(
                 exchange,
                 routingKey,
                 message.payload(),
+                rabbitMessage -> {
+                    rabbitMessage.getMessageProperties().setHeader(
+                            PUBLISH_STARTED_HEADER,
+                            publishStartedAtEpochMs
+                    );
+                    return rabbitMessage;
+                },
                 correlationData
         );
 
         try {
             CorrelationData.Confirm confirm =
-                    correlationData.getFuture().get(5, TimeUnit.SECONDS);
+                    correlationData.getFuture().get(
+                            5,
+                            TimeUnit.SECONDS
+                    );
 
             if (!confirm.ack()) {
                 throw new IllegalStateException(
@@ -109,12 +163,20 @@ public class OutboxPublisher {
 
             if (correlationData.getReturned() != null) {
                 throw new IllegalStateException(
-                        "RabbitMQ returned unroutable event " + message.id()
-                                + ": " + correlationData.getReturned().getReplyText()
+                        "RabbitMQ returned unroutable event "
+                                + message.id()
+                                + ": "
+                                + correlationData.getReturned()
+                                        .getReplyText()
                 );
             }
 
+            return TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - confirmStartedNanos
+            );
+
         } catch (Exception exception) {
+
             throw new IllegalStateException(
                     "RabbitMQ confirmation failed for event "
                             + message.id(),

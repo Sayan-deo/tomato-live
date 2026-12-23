@@ -8,7 +8,6 @@ import org.springframework.transaction.annotation.Transactional;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -43,52 +42,130 @@ public class RiderOfferReservationService {
             Instant expiresAt
     ) {}
 
+    public enum ReservationOutcome {
+        RESERVED,
+        ORDER_NOT_FOUND,
+        ORDER_NOT_ELIGIBLE,
+        ORDER_ALREADY_ASSIGNED,
+        PENDING_OFFER_EXISTS,
+        RIDER_ALREADY_OFFERED,
+        RIDER_NOT_FOUND,
+        RIDER_UNAVAILABLE
+    }
+
+    public record ReservationResult(
+            ReservationOutcome outcome,
+            OfferReservation reservation
+    ) {
+        public ReservationResult {
+            if (outcome == null) {
+                throw new IllegalArgumentException(
+                        "Reservation outcome cannot be null"
+                );
+            }
+
+            if ((outcome == ReservationOutcome.RESERVED)
+                    != (reservation != null)) {
+                throw new IllegalArgumentException(
+                        "Only RESERVED results may contain a reservation"
+                );
+            }
+        }
+
+        public boolean isReserved() {
+            return outcome == ReservationOutcome.RESERVED;
+        }
+    }
+
+    private record LockedOrder(
+            UUID id,
+            String status,
+            String paymentStatus,
+            UUID assignedRiderId
+    ) {}
+
     /**
-     * Reserves one rider slot and creates a pending offer.
+     * Reserves one rider capacity slot and creates a PENDING offer.
      *
-     * Returns empty if the order or rider is not eligible,
-     * if the order already has a pending offer, or if this rider
-     * already has an offer record for this order.
+     * Lock ordering is always:
+     *     order row -> rider row
      *
-     * All database changes commit or roll back together.
+     * The order lock serializes competing dispatch attempts for the same
+     * order. The rider lock serializes capacity reservations across orders.
+     * Capacity increment and offer insertion commit or roll back together.
      */
     @Transactional
-    public Optional<OfferReservation> reserve(
-            UUID orderId,
-            UUID riderId
-    ) {
+    public ReservationResult reserve(UUID orderId, UUID riderId) {
+
         Instant now = Instant.now();
         Instant cutoff = now.minusSeconds(staleAfterSeconds);
         Instant expiresAt = now.plusSeconds(offerTimeoutSeconds);
 
-        // 1. Lock the order first (consistent lock order: order -> rider).
-        List<UUID> orders = jdbcTemplate.query(
+        // 1. Lock the order regardless of its current state.
+        //    Do not filter READY/paid/unassigned in this query: we need
+        //    to distinguish the reason reservation cannot proceed.
+        List<LockedOrder> orders = jdbcTemplate.query(
                 """
-                SELECT id
+                SELECT id, status, payment_status, assigned_rider_id
                 FROM orders
                 WHERE id = ?
-                  AND status = 'READY'
-                  AND payment_status = 'SUCCEEDED'
-                  AND assigned_rider_id IS NULL
                 FOR UPDATE
                 """,
-                (rs, rowNum) -> rs.getObject("id", UUID.class),
+                (rs, rowNum) -> new LockedOrder(
+                        rs.getObject("id", UUID.class),
+                        rs.getString("status"),
+                        rs.getString("payment_status"),
+                        rs.getObject("assigned_rider_id", UUID.class)
+                ),
                 orderId
         );
 
         if (orders.isEmpty()) {
-            return Optional.empty();
+            return result(ReservationOutcome.ORDER_NOT_FOUND);
         }
 
-        // 2. Do not create multiple simultaneous pending offers for an order,
-        //    and do not re-offer the same order to a rider already offered it.
-        Boolean hasExistingConflict = jdbcTemplate.queryForObject(
+        LockedOrder order = orders.getFirst();
+
+        // 2. Assignment is a distinct terminal outcome.
+        if (order.assignedRiderId() != null) {
+            return result(ReservationOutcome.ORDER_ALREADY_ASSIGNED);
+        }
+
+        // 3. The order must be READY and paid.
+        if (!"READY".equals(order.status())
+                || !"SUCCEEDED".equals(order.paymentStatus())) {
+            return result(ReservationOutcome.ORDER_NOT_ELIGIBLE);
+        }
+
+        // 4. Check for an existing pending offer before checking rider
+        //    history. The order lock makes this check authoritative among
+        //    callers using this reservation service.
+        Boolean hasPendingOffer = jdbcTemplate.queryForObject(
                 """
                 SELECT EXISTS (
                     SELECT 1
                     FROM rider_offers
                     WHERE order_id = ?
-                      AND (status = 'PENDING' OR rider_id = ?)
+                      AND status = 'PENDING'
+                )
+                """,
+                Boolean.class,
+                orderId
+        );
+
+        if (Boolean.TRUE.equals(hasPendingOffer)) {
+            return result(ReservationOutcome.PENDING_OFFER_EXISTS);
+        }
+
+        // 5. A rider who has already received an offer for this order
+        //    must not receive it again, even if the previous offer ended.
+        Boolean riderAlreadyOffered = jdbcTemplate.queryForObject(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM rider_offers
+                    WHERE order_id = ?
+                      AND rider_id = ?
                 )
                 """,
                 Boolean.class,
@@ -96,11 +173,11 @@ public class RiderOfferReservationService {
                 riderId
         );
 
-        if (Boolean.TRUE.equals(hasExistingConflict)) {
-            return Optional.empty();
+        if (Boolean.TRUE.equals(riderAlreadyOffered)) {
+            return result(ReservationOutcome.RIDER_ALREADY_OFFERED);
         }
 
-        // 3. Lock the rider row.
+        // 6. Lock the rider only after the order lock.
         List<UUID> riders = jdbcTemplate.query(
                 """
                 SELECT id
@@ -113,10 +190,11 @@ public class RiderOfferReservationService {
         );
 
         if (riders.isEmpty()) {
-            return Optional.empty();
+            return result(ReservationOutcome.RIDER_NOT_FOUND);
         }
 
-        // 4. Atomically reserve capacity under the row lock.
+        // 7. Atomically reserve one capacity slot.
+        //    Keep the predicates in the UPDATE as a final safety check.
         int updated = jdbcTemplate.update(
                 """
                 UPDATE riders
@@ -131,10 +209,11 @@ public class RiderOfferReservationService {
         );
 
         if (updated != 1) {
-            return Optional.empty();
+            return result(ReservationOutcome.RIDER_UNAVAILABLE);
         }
 
-        // 5. Create the pending offer.
+        // 8. Insert the offer in the same transaction as the capacity
+        //    increment. Any insert failure rolls the increment back.
         UUID offerId = UUID.randomUUID();
 
         jdbcTemplate.update(
@@ -154,13 +233,20 @@ public class RiderOfferReservationService {
                 Timestamp.from(expiresAt)
         );
 
-        return Optional.of(
-                new OfferReservation(
-                        offerId,
-                        orderId,
-                        riderId,
-                        expiresAt
-                )
+        OfferReservation reservation = new OfferReservation(
+                offerId,
+                orderId,
+                riderId,
+                expiresAt
         );
+
+        return new ReservationResult(
+                ReservationOutcome.RESERVED,
+                reservation
+        );
+    }
+
+    private ReservationResult result(ReservationOutcome outcome) {
+        return new ReservationResult(outcome, null);
     }
 }

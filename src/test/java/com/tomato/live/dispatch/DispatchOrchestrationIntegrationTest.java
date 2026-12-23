@@ -276,7 +276,17 @@ class DispatchOrchestrationIntegrationTest {
 
             long createdCount = (r1 == DispatchResult.OFFER_CREATED ? 1 : 0)
                     + (r2 == DispatchResult.OFFER_CREATED ? 1 : 0);
-            assertEquals(1, createdCount, "At most one concurrent dispatch may create a pending offer");
+            assertEquals(1, createdCount, "Exactly one concurrent dispatch may create an offer");
+            assertTrue(
+                    r1 == DispatchResult.OFFER_CREATED
+                            || r1 == DispatchResult.ALREADY_HAS_PENDING_OFFER,
+                    "Unexpected result for r1: " + r1
+            );
+            assertTrue(
+                    r2 == DispatchResult.OFFER_CREATED
+                            || r2 == DispatchResult.ALREADY_HAS_PENDING_OFFER,
+                    "Unexpected result for r2: " + r2
+            );
             assertEquals(1, countOffersForOrder(orderId));
             assertEquals(1, fetchRiderLoad(riderOne) + fetchRiderLoad(riderTwo));
         } finally {

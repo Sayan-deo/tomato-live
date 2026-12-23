@@ -1,8 +1,13 @@
 package com.tomato.live.dispatch.service;
 
+import com.tomato.live.dispatch.service.RiderOfferReservationService.OfferReservation;
+import com.tomato.live.dispatch.service.RiderOfferReservationService.ReservationOutcome;
+import com.tomato.live.dispatch.service.RiderOfferReservationService.ReservationResult;
 import com.tomato.live.rider.dto.NearbyRiderResponse;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -20,7 +25,6 @@ public class DispatchService {
     private final JdbcTemplate jdbcTemplate;
     private final DispatchCandidateService candidateService;
     private final RiderOfferReservationService reservationService;
-
     private final double radiusKm;
     private final int candidateLimit;
 
@@ -33,8 +37,7 @@ public class DispatchService {
             @Value("${dispatch.candidate-limit:100}")
             int candidateLimit
     ) {
-        if (radiusKm <= 0 || candidateLimit <= 0
-                || candidateLimit > 100) {
+        if (radiusKm <= 0 || candidateLimit <= 0 || candidateLimit > 100) {
             throw new IllegalArgumentException(
                     "Invalid dispatch search configuration"
             );
@@ -68,39 +71,39 @@ public class DispatchService {
 
     public DispatchResult dispatch(UUID orderId) {
 
-        Optional<DispatchOrder> optionalOrder =
-                jdbcTemplate.query(
-                        """
-                        SELECT
-                            o.id,
-                            o.status,
-                            o.payment_status,
-                            o.assigned_rider_id,
-                            r.latitude,
-                            r.longitude,
-                            r.active
-                        FROM orders o
-                        JOIN restaurants r
-                            ON r.id = o.restaurant_id
-                        WHERE o.id = ?
-                        """,
-                        (rs, rowNum) -> new DispatchOrder(
-                                rs.getObject("id", UUID.class),
-                                rs.getString("status"),
-                                rs.getString("payment_status"),
-                                rs.getObject(
-                                        "assigned_rider_id", UUID.class
-                                ),
-                                rs.getObject("latitude") == null
-                                        ? null
-                                        : rs.getDouble("latitude"),
-                                rs.getObject("longitude") == null
-                                        ? null
-                                        : rs.getDouble("longitude"),
-                                rs.getBoolean("active")
-                        ),
-                        orderId
-                ).stream().findFirst();
+        // This read is for routing and candidate discovery only.
+        // ReservationService performs the authoritative locked checks.
+        Optional<DispatchOrder> optionalOrder = jdbcTemplate.query(
+                """
+                SELECT
+                    o.id,
+                    o.status,
+                    o.payment_status,
+                    o.assigned_rider_id,
+                    r.latitude,
+                    r.longitude,
+                    r.active
+                FROM orders o
+                LEFT JOIN restaurants r
+                    ON r.id = o.restaurant_id
+                WHERE o.id = ?
+                """,
+                (rs, rowNum) -> new DispatchOrder(
+                        rs.getObject("id", UUID.class),
+                        rs.getString("status"),
+                        rs.getString("payment_status"),
+                        rs.getObject("assigned_rider_id", UUID.class),
+                        rs.getObject("latitude") == null
+                                ? null
+                                : rs.getDouble("latitude"),
+                        rs.getObject("longitude") == null
+                                ? null
+                                : rs.getDouble("longitude"),
+                        rs.getObject("active") != null
+                                && rs.getBoolean("active")
+                ),
+                orderId
+        ).stream().findFirst();
 
         if (optionalOrder.isEmpty()) {
             log.warn("Dispatch skipped: order {} was not found", orderId);
@@ -109,15 +112,17 @@ public class DispatchService {
 
         DispatchOrder order = optionalOrder.get();
 
+        if (order.assignedRiderId() != null) {
+            return DispatchResult.ALREADY_ASSIGNED;
+        }
+
         if (!"READY".equals(order.status())
                 || !"SUCCEEDED".equals(order.paymentStatus())) {
             return DispatchResult.ORDER_NOT_ELIGIBLE;
         }
 
-        if (order.assignedRiderId() != null) {
-            return DispatchResult.ALREADY_ASSIGNED;
-        }
-
+        // Fast path only. A concurrent worker may create an offer after
+        // this check, so reserve() must still handle that race.
         Boolean hasPendingOffer = jdbcTemplate.queryForObject(
                 """
                 SELECT EXISTS (
@@ -138,13 +143,11 @@ public class DispatchService {
         if (!order.restaurantActive()
                 || order.restaurantLatitude() == null
                 || order.restaurantLongitude() == null) {
-
             log.warn(
                     "Dispatch skipped: restaurant unavailable or has no "
                             + "coordinates for order {}",
                     orderId
             );
-
             return DispatchResult.RESTAURANT_UNAVAILABLE;
         }
 
@@ -163,15 +166,15 @@ public class DispatchService {
 
         for (NearbyRiderResponse candidate : candidates) {
 
-            Optional<RiderOfferReservationService.OfferReservation>
-                    reservation = reservationService.reserve(
-                            orderId,
-                            candidate.riderId()
-                    );
+            ReservationResult result = reservationService.reserve(
+                    orderId,
+                    candidate.riderId()
+            );
 
-            if (reservation.isPresent()) {
+            ReservationOutcome outcome = result.outcome();
 
-                var offer = reservation.get();
+            if (outcome == ReservationOutcome.RESERVED) {
+                OfferReservation offer = result.reservation();
 
                 log.info(
                         "Dispatch offer created: order={}, rider={}, "
@@ -184,6 +187,39 @@ public class DispatchService {
                 );
 
                 return DispatchResult.OFFER_CREATED;
+            }
+
+            // These outcomes concern the order, not this candidate.
+            // Stop immediately rather than scanning more riders.
+            switch (outcome) {
+                case ORDER_ALREADY_ASSIGNED:
+                    return DispatchResult.ALREADY_ASSIGNED;
+
+                case PENDING_OFFER_EXISTS:
+                    return DispatchResult.ALREADY_HAS_PENDING_OFFER;
+
+                case ORDER_NOT_FOUND:
+                case ORDER_NOT_ELIGIBLE:
+                    return DispatchResult.ORDER_NOT_ELIGIBLE;
+
+                // These outcomes concern only this rider. Try the next
+                // candidate in distance order.
+                case RIDER_ALREADY_OFFERED:
+                case RIDER_NOT_FOUND:
+                case RIDER_UNAVAILABLE:
+                    log.debug(
+                            "Skipping rider {} for order {}: {}",
+                            candidate.riderId(),
+                            orderId,
+                            outcome
+                    );
+                    break;
+
+                case RESERVED:
+                    // Handled above.
+                    throw new IllegalStateException(
+                            "Unexpected reservation outcome handling"
+                    );
             }
         }
 
