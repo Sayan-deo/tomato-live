@@ -1,15 +1,11 @@
 package com.tomato.live.outbox;
 
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
-@ConditionalOnProperty(
-        name = "outbox.publisher.enabled",
-        havingValue = "true",
-        matchIfMissing = true
-)
+@ConditionalOnExpression("${tomato.worker.enabled:true} and ${outbox.publisher.enabled:true}")
 public class OutboxPublisherScheduler {
 
     private final OutboxPublisher outboxPublisher;
@@ -19,7 +15,8 @@ public class OutboxPublisherScheduler {
     }
 
     @Scheduled(
-            fixedDelayString = "${outbox.publisher.fixed-delay-ms:1000}"
+            fixedDelayString = "${outbox.publisher.fixed-delay-ms:1000}",
+            initialDelayString = "${outbox.publisher.initial-delay-ms:0}"
     )
     public void pollOutbox() {
         outboxPublisher.publishPendingEvents();

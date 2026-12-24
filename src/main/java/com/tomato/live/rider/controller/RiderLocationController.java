@@ -10,6 +10,7 @@ import com.tomato.live.rider.service.RiderLocationService;
 
 import jakarta.validation.Valid;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -28,6 +29,7 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/riders")
+@ConditionalOnProperty(name = "tomato.api.enabled", havingValue = "true", matchIfMissing = true)
 public class RiderLocationController {
 
     private final RiderLocationService riderLocationService;

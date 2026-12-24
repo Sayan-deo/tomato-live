@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+
+# ==============================================================================
+# Stage 1: Reproducible Maven build (Java 21)
+# ==============================================================================
+FROM eclipse-temurin:21-jdk-alpine AS build
+WORKDIR /workspace
+
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN chmod +x mvnw && ./mvnw dependency:go-offline -B
+
+COPY src/ src/
+RUN ./mvnw package -DskipTests -B
+
+# ==============================================================================
+# Stage 2: Minimal non-root Java 21 runtime for dedicated always-on Worker
+# (RabbitMQ consumer, outbox publisher, dispatch retry & offer expiry schedulers)
+# ==============================================================================
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+
+RUN apk add --no-cache curl \
+    && addgroup -S appgroup \
+    && adduser -S appuser -G appgroup
+
+COPY --from=build --chown=appuser:appgroup /workspace/target/tomato-live-*.jar /app/app.jar
+
+USER appuser
+
+ENV PORT=8081
+ENV SPRING_PROFILES_ACTIVE=prod,worker
+ENV JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError -Djava.security.egd=file:/dev/./urandom"
+
+EXPOSE 8081
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:${PORT}/actuator/health/liveness || exit 1
+
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar --server.port=${PORT}"]

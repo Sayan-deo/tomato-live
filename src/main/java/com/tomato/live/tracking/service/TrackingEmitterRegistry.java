@@ -1,6 +1,7 @@
 package com.tomato.live.tracking.service;
 
 import com.tomato.live.tracking.dto.TrackingUpdate;
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -19,11 +20,15 @@ public class TrackingEmitterRegistry {
             new ConcurrentHashMap<>();
 
     private final long timeoutMs;
+    private final long reconnectMs;
 
     public TrackingEmitterRegistry(
             @Value("${tracking.emitter.timeout-ms:1800000}")
-            long timeoutMs) {
+            long timeoutMs,
+            @Value("${tracking.emitter.reconnect-ms:3000}")
+            long reconnectMs) {
         this.timeoutMs = timeoutMs;
+        this.reconnectMs = reconnectMs;
     }
 
     public SseEmitter subscribe(UUID orderId) {
@@ -54,6 +59,7 @@ public class TrackingEmitterRegistry {
             emitter.send(SseEmitter.event()
                     .name("tracking")
                     .id(UUID.randomUUID().toString())
+                    .reconnectTime(reconnectMs)
                     .data(update));
         } catch (IOException | IllegalStateException exception) {
             remove(orderId, emitter);
@@ -82,6 +88,24 @@ public class TrackingEmitterRegistry {
         }
     }
 
+    public void sendHeartbeat(UUID orderId) {
+        CopyOnWriteArrayList<SseEmitter> subscribers =
+                emitters.get(orderId);
+
+        if (subscribers == null) {
+            return;
+        }
+
+        for (SseEmitter emitter : subscribers) {
+            try {
+                emitter.send(SseEmitter.event().comment("heartbeat"));
+            } catch (IOException | IllegalStateException exception) {
+                remove(orderId, emitter);
+                emitter.completeWithError(exception);
+            }
+        }
+    }
+
     public void complete(UUID orderId) {
         CopyOnWriteArrayList<SseEmitter> subscribers =
                 emitters.remove(orderId);
@@ -93,8 +117,20 @@ public class TrackingEmitterRegistry {
         subscribers.forEach(SseEmitter::complete);
     }
 
+    public boolean hasSubscribers(UUID orderId) {
+        CopyOnWriteArrayList<SseEmitter> subscribers = emitters.get(orderId);
+        return subscribers != null && !subscribers.isEmpty();
+    }
+
     public Set<UUID> activeOrderIds() {
         return Set.copyOf(emitters.keySet());
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        for (UUID orderId : activeOrderIds()) {
+            complete(orderId);
+        }
     }
 
     private void remove(UUID orderId, SseEmitter emitter) {

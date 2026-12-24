@@ -1,6 +1,7 @@
 package com.tomato.live.delivery.service;
 
 import com.tomato.live.delivery.dto.DeliveryActionResponse;
+import com.tomato.live.tracking.service.TrackingEventPublisher;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -17,9 +18,14 @@ import java.util.UUID;
 public class DeliveryLifecycleService {
 
     private final JdbcTemplate jdbcTemplate;
+    private final TrackingEventPublisher trackingEventPublisher;
 
-    public DeliveryLifecycleService(JdbcTemplate jdbcTemplate) {
+    public DeliveryLifecycleService(
+            JdbcTemplate jdbcTemplate,
+            TrackingEventPublisher trackingEventPublisher
+    ) {
         this.jdbcTemplate = jdbcTemplate;
+        this.trackingEventPublisher = trackingEventPublisher;
     }
 
     @Transactional(readOnly = true)
@@ -136,6 +142,7 @@ public class DeliveryLifecycleService {
 
         recordOrderEvent(orderId, "ORDER_PICKED_UP",
                 "Rider picked up the order");
+        trackingEventPublisher.publishOrderUpdateAfterCommit(orderId);
 
         return new DeliveryActionResponse(
                 deliveryId, orderId, riderId,
@@ -224,6 +231,7 @@ public class DeliveryLifecycleService {
 
         recordOrderEvent(orderId, "ORDER_DELIVERED",
                 "Order successfully delivered");
+        trackingEventPublisher.publishOrderUpdateAfterCommit(orderId);
 
         return new DeliveryActionResponse(
                 deliveryId, orderId, riderId,

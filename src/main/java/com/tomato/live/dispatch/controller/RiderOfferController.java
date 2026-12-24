@@ -3,6 +3,7 @@ package com.tomato.live.dispatch.controller;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.tomato.live.dispatch.dto.OfferActionResponse;
 import com.tomato.live.dispatch.service.RiderOfferService;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -20,6 +21,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/riders/{riderId}/offers")
 @PreAuthorize("hasRole('RIDER')")
+@ConditionalOnProperty(name = "tomato.api.enabled", havingValue = "true", matchIfMissing = true)
 public class RiderOfferController {
 
     private final RiderOfferService riderOfferService;

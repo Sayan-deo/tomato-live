@@ -11,6 +11,7 @@ import com.tomato.live.order.repository.OrderRepository;
 import com.tomato.live.outbox.OutboxService;
 import com.tomato.live.restaurant.entity.Restaurant;
 import com.tomato.live.restaurant.repository.RestaurantRepository;
+import com.tomato.live.tracking.service.TrackingEventPublisher;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -27,19 +28,22 @@ public class OrderLifecycleService {
     private final RestaurantRepository restaurantRepository;
     private final CustomerRepository customerRepository;
     private final OutboxService outboxService;
+    private final TrackingEventPublisher trackingEventPublisher;
 
     public OrderLifecycleService(
             OrderRepository orderRepository,
             OrderEventRepository orderEventRepository,
             RestaurantRepository restaurantRepository,
             CustomerRepository customerRepository,
-            OutboxService outboxService
+            OutboxService outboxService,
+            TrackingEventPublisher trackingEventPublisher
     ) {
         this.orderRepository = orderRepository;
         this.orderEventRepository = orderEventRepository;
         this.restaurantRepository = restaurantRepository;
         this.customerRepository = customerRepository;
         this.outboxService = outboxService;
+        this.trackingEventPublisher = trackingEventPublisher;
     }
 
     @Transactional
@@ -110,6 +114,7 @@ public class OrderLifecycleService {
         ));
 
         orderRepository.flush();
+        trackingEventPublisher.publishOrderUpdateAfterCommit(order.getId());
 
         return OrderLifecycleResponse.from(order);
     }
@@ -158,6 +163,7 @@ public class OrderLifecycleService {
         ));
 
         orderRepository.flush();
+        trackingEventPublisher.publishOrderUpdateAfterCommit(order.getId());
 
         return OrderLifecycleResponse.from(order);
     }

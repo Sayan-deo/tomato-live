@@ -4,6 +4,7 @@ import com.tomato.live.support.dto.SupportAskRequest;
 import com.tomato.live.support.dto.SupportAskResponse;
 import com.tomato.live.support.service.SupportService;
 import jakarta.validation.Valid;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -17,6 +18,7 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/support")
+@ConditionalOnProperty(name = "tomato.api.enabled", havingValue = "true", matchIfMissing = true)
 public class SupportController {
 
     private final SupportService supportService;

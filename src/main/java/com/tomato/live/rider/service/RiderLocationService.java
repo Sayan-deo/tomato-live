@@ -2,6 +2,7 @@ package com.tomato.live.rider.service;
 
 import com.tomato.live.rider.dto.RiderLocationRequest;
 import com.tomato.live.rider.dto.RiderLocationResponse;
+import com.tomato.live.tracking.service.TrackingEventPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.EmptyResultDataAccessException;
@@ -33,13 +34,16 @@ public class RiderLocationService {
 
     private final JdbcTemplate jdbcTemplate;
     private final RiderGeoService riderGeoService;
+    private final TrackingEventPublisher trackingEventPublisher;
 
     public RiderLocationService(
             JdbcTemplate jdbcTemplate,
-            RiderGeoService riderGeoService
+            RiderGeoService riderGeoService,
+            TrackingEventPublisher trackingEventPublisher
     ) {
         this.jdbcTemplate = jdbcTemplate;
         this.riderGeoService = riderGeoService;
+        this.trackingEventPublisher = trackingEventPublisher;
     }
 
     private record LockedRider(UUID id, boolean online) {
@@ -177,6 +181,8 @@ public class RiderLocationService {
                 riderGeoService.removeRider(riderId);
             }
         });
+
+        trackingEventPublisher.publishActiveOrdersForRiderAfterCommit(riderId);
 
         return new RiderLocationResponse(
                 riderId,

@@ -142,6 +142,7 @@ public class SecurityConfig {
                     jwtAuthenticationConverter,
             AuthenticationEntryPoint authenticationEntryPoint,
             AccessDeniedHandler accessDeniedHandler,
+            @Value("${tomato.api.enabled:true}") boolean apiEnabled,
             @Value("${eval.api.enabled:false}") boolean evalApiEnabled) throws Exception {
 
         http
@@ -161,15 +162,23 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> {
                 auth.dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                     .requestMatchers(
+                        "/actuator/health",
+                        "/actuator/health/liveness",
+                        "/actuator/health/readiness"
+                    ).permitAll();
+                if (apiEnabled) {
+                    auth.requestMatchers(
                         "/api/auth/register",
                         "/api/auth/login",
-                        "/api/payments/webhook",
-                        "/actuator/health"
+                        "/api/payments/webhook"
                     ).permitAll();
-                if (evalApiEnabled) {
-                    auth.requestMatchers("/api/eval/**").permitAll();
+                    if (evalApiEnabled) {
+                        auth.requestMatchers("/api/eval/**").permitAll();
+                    }
+                    auth.anyRequest().authenticated();
+                } else {
+                    auth.anyRequest().denyAll();
                 }
-                auth.anyRequest().authenticated();
             })
 
             .oauth2ResourceServer(oauth2 -> oauth2

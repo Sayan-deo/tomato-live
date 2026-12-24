@@ -2,6 +2,7 @@ package com.tomato.live.delivery.controller;
 
 import com.tomato.live.delivery.dto.DeliveryActionResponse;
 import com.tomato.live.delivery.service.DeliveryLifecycleService;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -18,6 +19,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/riders/{riderId}/deliveries")
 @PreAuthorize("hasRole('RIDER')")
+@ConditionalOnProperty(name = "tomato.api.enabled", havingValue = "true", matchIfMissing = true)
 public class DeliveryController {
 
     private final DeliveryLifecycleService deliveryLifecycleService;

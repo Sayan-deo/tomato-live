@@ -7,6 +7,7 @@ import com.tomato.live.auth.service.AuthService;
 
 import jakarta.validation.Valid;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -16,6 +17,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/auth")
+@ConditionalOnProperty(name = "tomato.api.enabled", havingValue = "true", matchIfMissing = true)
 public class AuthController {
 
     private final AuthService authService;

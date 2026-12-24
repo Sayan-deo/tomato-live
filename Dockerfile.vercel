@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+
+# ==============================================================================
+# Stage 1: Reproducible Maven build (Java 21)
+# ==============================================================================
+FROM eclipse-temurin:21-jdk-alpine AS build
+WORKDIR /workspace
+
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN chmod +x mvnw && ./mvnw dependency:go-offline -B
+
+COPY src/ src/
+RUN ./mvnw package -DskipTests -B
+
+# ==============================================================================
+# Stage 2: Minimal non-root Java 21 runtime for Vercel Custom Container Runtime
+# ==============================================================================
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+
+RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+
+COPY --from=build --chown=appuser:appgroup /workspace/target/tomato-live-*.jar /app/app.jar
+
+USER appuser
+
+# Vercel injects PORT dynamically (default 8080 for unprivileged local runs;
+# Spring Boot binds server.port=${PORT:8080}).
+ENV PORT=8080
+ENV SPRING_PROFILES_ACTIVE=prod,api
+ENV JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError -Djava.security.egd=file:/dev/./urandom"
+
+EXPOSE 8080
+
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar --server.port=${PORT}"]

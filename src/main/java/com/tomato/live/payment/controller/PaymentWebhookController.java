@@ -1,6 +1,7 @@
 package com.tomato.live.payment.controller;
 
 import com.tomato.live.payment.service.PaymentWebhookService;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -12,6 +13,7 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/payments")
+@ConditionalOnProperty(name = "tomato.api.enabled", havingValue = "true", matchIfMissing = true)
 public class PaymentWebhookController {
 
     private final PaymentWebhookService paymentWebhookService;

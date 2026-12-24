@@ -1,6 +1,7 @@
 package com.tomato.live.tracking.service;
 
 import com.tomato.live.tracking.dto.TrackingUpdate;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -8,6 +9,7 @@ import java.util.Set;
 import java.util.UUID;
 
 @Component
+@ConditionalOnExpression("${tomato.api.enabled:true} and ${tracking.broadcast.enabled:true}")
 public class TrackingBroadcastScheduler {
 
     private final TrackingService trackingService;
@@ -42,6 +44,14 @@ public class TrackingBroadcastScheduler {
                 // updates for other customers.
                 registry.complete(orderId);
             }
+        }
+    }
+
+    @Scheduled(fixedDelayString =
+            "${tracking.heartbeat.fixed-delay-ms:15000}")
+    public void sendHeartbeats() {
+        for (UUID orderId : registry.activeOrderIds()) {
+            registry.sendHeartbeat(orderId);
         }
     }
 }

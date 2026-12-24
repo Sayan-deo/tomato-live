@@ -1,0 +1,36 @@
+# Never copy secrets or local environment files into container images
+.env
+.env.*
+!.env.example
+
+# Git metadata and CI files
+.git
+.github
+.gitignore
+.gitattributes
+
+# Build outputs and local caches
+target/
+build/
+*.log
+logs/
+*.pid
+*.sock
+*.sql.bak
+*.dump
+
+# IDE & OS artifacts
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Non-runtime docs and load-testing scripts
+load-tests/
+README.md
+ARCHITECTURE.md
+HELP.md
+compose.yaml
+Dockerfile*
+vercel.json

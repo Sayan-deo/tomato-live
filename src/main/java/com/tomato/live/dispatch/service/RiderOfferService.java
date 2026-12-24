@@ -1,6 +1,7 @@
 package com.tomato.live.dispatch.service;
 
 import com.tomato.live.dispatch.dto.OfferActionResponse;
+import com.tomato.live.tracking.service.TrackingEventPublisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -24,13 +25,16 @@ public class RiderOfferService {
 
     private final JdbcTemplate jdbcTemplate;
     private final DispatchService dispatchService;
+    private final TrackingEventPublisher trackingEventPublisher;
 
     public RiderOfferService(
             JdbcTemplate jdbcTemplate,
-            DispatchService dispatchService
+            DispatchService dispatchService,
+            TrackingEventPublisher trackingEventPublisher
     ) {
         this.jdbcTemplate = jdbcTemplate;
         this.dispatchService = dispatchService;
+        this.trackingEventPublisher = trackingEventPublisher;
     }
 
     private record OfferReference(
@@ -415,6 +419,8 @@ public class RiderOfferService {
                 riderId,
                 Timestamp.from(now)
         );
+
+        trackingEventPublisher.publishOrderUpdateAfterCommit(offer.orderId());
 
         return response(offer, "ACCEPTED", false, true);
     }
