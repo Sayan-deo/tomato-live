@@ -1,0 +1,27 @@
+# Secrets & local state
+.env
+.env.*
+!.env.example
+.neon
+.vercel
+
+# Build outputs & Node files (Java container build only needs pom.xml, mvnw, .mvn/, src/, Dockerfile.vercel, vercel.json)
+target/
+build/
+node_modules/
+package.json
+package-lock.json
+neon.ts
+neon-auth/
+lib/
+
+# Other deployment/local tooling
+fly.toml
+compose.yaml
+Dockerfile.worker
+load-tests/
+.agents/
+*.log
+logs/
+*.sql.bak
+*.dump

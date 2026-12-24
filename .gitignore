@@ -42,6 +42,11 @@ logs/
 *.pid
 *.sock
 
+# Node / Neon CLI local dependencies
+node_modules/
+
 # Database backups and local data
 *.sql.bak
 *.dump
+.neon
+.vercel

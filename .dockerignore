@@ -12,6 +12,12 @@
 # Build outputs and local caches
 target/
 build/
+node_modules/
+.neon
+neon.ts
+package.json
+package-lock.json
+neon-auth/
 *.log
 logs/
 *.pid
