@@ -15,6 +15,7 @@ import com.tomato.live.rider.controller.RiderLocationController;
 import com.tomato.live.support.controller.SupportController;
 import com.tomato.live.tracking.controller.TrackingController;
 import com.tomato.live.tracking.service.TrackingBroadcastScheduler;
+import com.tomato.live.web.controller.RootController;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -65,6 +66,7 @@ class WorkerModeIntegrationTest {
         assertEquals(0, context.getBeansOfType(DeliveryController.class).size());
         assertEquals(0, context.getBeansOfType(TrackingController.class).size());
         assertEquals(0, context.getBeansOfType(SupportController.class).size());
+        assertEquals(0, context.getBeansOfType(RootController.class).size());
         assertEquals(0, context.getBeansOfType(TrackingBroadcastScheduler.class).size());
 
         // Health probe remains accessible for container orchestrators
@@ -72,7 +74,10 @@ class WorkerModeIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("UP"));
 
-        // Non-health endpoints are denied in worker mode
+        // Non-health endpoints (including GET /) are denied in worker mode
+        mockMvc.perform(get("/"))
+                .andExpect(status().isUnauthorized());
+
         mockMvc.perform(post("/api/auth/login"))
                 .andExpect(status().isUnauthorized());
     }

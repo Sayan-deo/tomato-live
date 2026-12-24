@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.convert.converter.Converter;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.AbstractAuthenticationToken;
@@ -167,11 +168,12 @@ public class SecurityConfig {
                         "/actuator/health/readiness"
                     ).permitAll();
                 if (apiEnabled) {
-                    auth.requestMatchers(
-                        "/api/auth/register",
-                        "/api/auth/login",
-                        "/api/payments/webhook"
-                    ).permitAll();
+                    auth.requestMatchers(HttpMethod.GET, "/").permitAll()
+                        .requestMatchers(
+                            "/api/auth/register",
+                            "/api/auth/login",
+                            "/api/payments/webhook"
+                        ).permitAll();
                     if (evalApiEnabled) {
                         auth.requestMatchers("/api/eval/**").permitAll();
                     }

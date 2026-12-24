@@ -9,6 +9,7 @@ import com.tomato.live.order.controller.OrderController;
 import com.tomato.live.outbox.OutboxPublisher;
 import com.tomato.live.outbox.OutboxPublisherScheduler;
 import com.tomato.live.tracking.controller.TrackingController;
+import com.tomato.live.web.controller.RootController;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -39,6 +40,7 @@ class ApiModeIntegrationTest {
         assertTrue(context.getBeansOfType(AuthController.class).size() == 1);
         assertTrue(context.getBeansOfType(OrderController.class).size() == 1);
         assertTrue(context.getBeansOfType(TrackingController.class).size() == 1);
+        assertTrue(context.getBeansOfType(RootController.class).size() == 1);
 
         // Worker-only beans MUST NOT be loaded in API mode
         assertEquals(0, context.getBeansOfType(DispatchRabbitConfig.class).size());
@@ -50,6 +52,11 @@ class ApiModeIntegrationTest {
 
         mockMvc.perform(get("/actuator/health"))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"));
+
+        mockMvc.perform(get("/"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.application").value("Tomato Live"))
                 .andExpect(jsonPath("$.status").value("UP"));
     }
 }
