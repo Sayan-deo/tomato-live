@@ -439,4 +439,224 @@ class PaymentWebhookIntegrationTest {
             executor.shutdownNow();
         }
     }
+
+    @Test
+    void shouldRejectSameEventIdUsedForDifferentOrders() throws Exception {
+        OrderFixture firstOrder = createOrderFixture(new BigDecimal("150.00"), 1);
+        OrderFixture secondOrder = createOrderFixture(new BigDecimal("150.00"), 1);
+
+        String eventId = "evt_" + UUID.randomUUID();
+        String firstBody = webhookBody(eventId, "payment.succeeded", firstOrder.orderId(), firstOrder.total());
+        String secondBody = webhookBody(eventId, "payment.succeeded", secondOrder.orderId(), secondOrder.total());
+
+        String firstSignature = sign(Instant.now().getEpochSecond(), firstBody);
+        String secondSignature = sign(Instant.now().getEpochSecond(), secondBody);
+
+        mockMvc.perform(
+                post("/api/payments/webhook")
+                        .header("X-Signature", firstSignature)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(firstBody)
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("processed"));
+
+        mockMvc.perform(
+                post("/api/payments/webhook")
+                        .header("X-Signature", secondSignature)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(secondBody)
+        ).andExpect(status().isConflict());
+
+        assertEquals(1, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM payment_events WHERE id = ?",
+                Integer.class,
+                eventId
+        ));
+        assertEquals(1, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM payments WHERE order_id = ?",
+                Integer.class,
+                firstOrder.orderId()
+        ));
+        assertEquals(0, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM payments WHERE order_id = ?",
+                Integer.class,
+                secondOrder.orderId()
+        ));
+        assertEquals("SUCCEEDED", jdbcTemplate.queryForObject(
+                "SELECT payment_status FROM orders WHERE id = ?",
+                String.class,
+                firstOrder.orderId()
+        ));
+        assertEquals("PENDING", jdbcTemplate.queryForObject(
+                "SELECT payment_status FROM orders WHERE id = ?",
+                String.class,
+                secondOrder.orderId()
+        ));
+    }
+
+    @Test
+    void shouldRejectConcurrentSameEventIdUsedForDifferentOrders() throws Exception {
+        OrderFixture firstOrder = createOrderFixture(new BigDecimal("150.00"), 1);
+        OrderFixture secondOrder = createOrderFixture(new BigDecimal("150.00"), 1);
+
+        String eventId = "evt_" + UUID.randomUUID();
+        String firstBody = webhookBody(eventId, "payment.succeeded", firstOrder.orderId(), firstOrder.total());
+        String secondBody = webhookBody(eventId, "payment.succeeded", secondOrder.orderId(), secondOrder.total());
+
+        String firstSignature = sign(Instant.now().getEpochSecond(), firstBody);
+        String secondSignature = sign(Instant.now().getEpochSecond(), secondBody);
+
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+            Future<MvcResult> first = executor.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Start timed out");
+                }
+                return mockMvc.perform(
+                        post("/api/payments/webhook")
+                                .header("X-Signature", firstSignature)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(firstBody)
+                ).andReturn();
+            });
+
+            Future<MvcResult> second = executor.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Start timed out");
+                }
+                return mockMvc.perform(
+                        post("/api/payments/webhook")
+                                .header("X-Signature", secondSignature)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(secondBody)
+                ).andReturn();
+            });
+
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
+            start.countDown();
+
+            MvcResult result1 = first.get(30, TimeUnit.SECONDS);
+            MvcResult result2 = second.get(30, TimeUnit.SECONDS);
+
+            assertEquals(
+                    Set.of(200, 409),
+                    Set.of(result1.getResponse().getStatus(), result2.getResponse().getStatus())
+            );
+
+            assertEquals(1, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM payment_events WHERE id = ?",
+                    Integer.class,
+                    eventId
+            ));
+
+            UUID winningOrderId = jdbcTemplate.queryForObject(
+                    "SELECT order_id FROM payment_events WHERE id = ?",
+                    UUID.class,
+                    eventId
+            );
+            UUID losingOrderId = winningOrderId.equals(firstOrder.orderId())
+                    ? secondOrder.orderId()
+                    : firstOrder.orderId();
+
+            assertEquals(1, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM payments WHERE order_id = ?",
+                    Integer.class,
+                    winningOrderId
+            ));
+            assertEquals("SUCCEEDED", jdbcTemplate.queryForObject(
+                    "SELECT payment_status FROM orders WHERE id = ?",
+                    String.class,
+                    winningOrderId
+            ));
+            assertEquals(0, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM payments WHERE order_id = ?",
+                    Integer.class,
+                    losingOrderId
+            ));
+            assertEquals("PENDING", jdbcTemplate.queryForObject(
+                    "SELECT payment_status FROM orders WHERE id = ?",
+                    String.class,
+                    losingOrderId
+            ));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldHandleConcurrentDifferentEventsForSameOrderWithoutDuplicatePayments() throws Exception {
+        OrderFixture fixture = createOrderFixture(new BigDecimal("120.00"), 2);
+        String eventIdOne = "evt_" + UUID.randomUUID();
+        String eventIdTwo = "evt_" + UUID.randomUUID();
+        String bodyOne = webhookBody(eventIdOne, "payment.succeeded", fixture.orderId(), fixture.total());
+        String bodyTwo = webhookBody(eventIdTwo, "payment.succeeded", fixture.orderId(), fixture.total());
+
+        String sigOne = sign(Instant.now().getEpochSecond(), bodyOne);
+        String sigTwo = sign(Instant.now().getEpochSecond(), bodyTwo);
+
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+            Future<MvcResult> first = executor.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Start timed out");
+                }
+                return mockMvc.perform(
+                        post("/api/payments/webhook")
+                                .header("X-Signature", sigOne)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(bodyOne)
+                ).andReturn();
+            });
+
+            Future<MvcResult> second = executor.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Start timed out");
+                }
+                return mockMvc.perform(
+                        post("/api/payments/webhook")
+                                .header("X-Signature", sigTwo)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(bodyTwo)
+                ).andReturn();
+            });
+
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
+            start.countDown();
+
+            MvcResult result1 = first.get(30, TimeUnit.SECONDS);
+            MvcResult result2 = second.get(30, TimeUnit.SECONDS);
+
+            assertEquals(200, result1.getResponse().getStatus());
+            assertEquals(200, result2.getResponse().getStatus());
+
+            assertEquals(1, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM payments WHERE order_id = ?",
+                    Integer.class,
+                    fixture.orderId()
+            ));
+            assertEquals("SUCCEEDED", jdbcTemplate.queryForObject(
+                    "SELECT payment_status FROM orders WHERE id = ?",
+                    String.class,
+                    fixture.orderId()
+            ));
+            assertEquals(2, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM payment_events WHERE order_id = ?",
+                    Integer.class,
+                    fixture.orderId()
+            ));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
 }

@@ -8,10 +8,13 @@ import com.tomato.live.payment.entity.Payment;
 import com.tomato.live.payment.entity.PaymentEvent;
 import com.tomato.live.payment.repository.PaymentEventRepository;
 import com.tomato.live.payment.repository.PaymentRepository;
+
 import jakarta.transaction.Transactional;
+
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
+
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -44,6 +47,7 @@ public class PaymentWebhookService {
     @Transactional
     public WebhookResult process(String rawBody, String signatureHeader) {
 
+        // 1. Verify webhook authenticity.
         if (!signatureVerifier.isValid(rawBody, signatureHeader)) {
             throw new ResponseStatusException(
                     HttpStatus.UNAUTHORIZED,
@@ -51,6 +55,7 @@ public class PaymentWebhookService {
             );
         }
 
+        // 2. Parse JSON.
         JsonNode root;
 
         try {
@@ -81,6 +86,7 @@ public class PaymentWebhookService {
             );
         }
 
+        // 3. Parse and validate order ID.
         UUID orderId;
 
         try {
@@ -92,6 +98,7 @@ public class PaymentWebhookService {
             );
         }
 
+        // 4. Validate payment amount.
         JsonNode amountNode = data.get("amount");
 
         if (amountNode == null || !amountNode.isNumber()) {
@@ -114,22 +121,44 @@ public class PaymentWebhookService {
                 ? data.get("provider_reference").asString()
                 : eventId;
 
-        // Fast duplicate check. The second check after locking handles
-        // simultaneous deliveries for the same order.
-        if (paymentEventRepository.existsById(eventId)) {
-            return new WebhookResult("duplicate", orderId);
-        }
-
+        // 5. Lock the order BEFORE claiming the event.
+        // This preserves 404 behaviour for unknown orders.
         Order order = orderRepository.findByIdForUpdate(orderId)
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.NOT_FOUND,
                         "Order not found"
                 ));
 
-        if (paymentEventRepository.existsById(eventId)) {
+        // 6. Atomically claim the event ID.
+        // Exactly one transaction can successfully insert a given ID.
+        int claimed = paymentEventRepository.claimEvent(
+                eventId,
+                orderId,
+                eventType
+        );
+
+        if (claimed == 0) {
+
+            // The event ID already exists. Check what it belongs to.
+            PaymentEvent existingEvent = paymentEventRepository.findById(eventId)
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Payment event conflict occurred but existing event was not found"
+                    ));
+
+            // Never acknowledge an event ID reused for another order/type.
+            if (!existingEvent.getOrderId().equals(orderId)
+                    || !existingEvent.getEventType().equals(eventType)) {
+
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Payment event ID has already been used for a different order or event type"
+                );
+            }
+
             return new WebhookResult("duplicate", orderId);
         }
 
+        // 7. Validate the order before changing payment state.
         if (order.getStatus() == OrderStatus.CANCELLED) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
@@ -146,12 +175,14 @@ public class PaymentWebhookService {
 
         if (order.getPaymentStatus() == PaymentStatus.FAILED
                 || order.getPaymentStatus() == PaymentStatus.REFUNDED) {
+
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
                     "Order payment cannot be marked successful"
             );
         }
 
+        // 8. Create or update the payment.
         Payment payment = paymentRepository.findByOrder_Id(orderId)
                 .orElse(null);
 
@@ -163,26 +194,32 @@ public class PaymentWebhookService {
             payment = paymentRepository.saveAndFlush(payment);
         }
 
+        // 9. Update order payment status.
         order.setPaymentStatus(PaymentStatus.SUCCEEDED);
         orderRepository.save(order);
 
-        PaymentEvent event = new PaymentEvent(
+        // 10. Associate the claimed event with the resulting payment.
+        int attached = paymentEventRepository.attachPayment(
                 eventId,
-                orderId,
-                eventType
+                payment.getId()
         );
-        event.setPaymentId(payment.getId());
 
-        paymentEventRepository.save(event);
+        if (attached != 1) {
+            throw new IllegalStateException(
+                    "Failed to associate payment with claimed webhook event"
+            );
+        }
 
         return new WebhookResult("processed", orderId);
     }
 
     private String requiredText(JsonNode node, String field) {
+
         JsonNode value = node.get(field);
 
         if (value == null || !value.isString()
                 || value.asString().isBlank()) {
+
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Missing or invalid field: " + field
