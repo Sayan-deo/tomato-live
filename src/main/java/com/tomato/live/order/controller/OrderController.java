@@ -13,16 +13,20 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.web.bind.annotation.PatchMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -65,7 +69,30 @@ public class OrderController {
                 .body(result.order());
     }
 
-    @PatchMapping("/{orderId}/status")
+    @GetMapping("/{orderId}")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<OrderResponse> getOrder(
+            @AuthenticationPrincipal Jwt jwt,
+            Authentication authentication,
+            @PathVariable UUID orderId
+    ) {
+        List<String> roles = authentication.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .toList();
+
+        OrderResponse response = orderService.getOrder(
+                UUID.fromString(jwt.getSubject()),
+                roles,
+                orderId
+        );
+
+        return ResponseEntity.ok(response);
+    }
+
+    @RequestMapping(
+            value = "/{orderId}/status",
+            method = {RequestMethod.PATCH, RequestMethod.POST}
+    )
     @PreAuthorize("hasRole('RESTAURANT')")
     public ResponseEntity<OrderLifecycleResponse> updateStatus(
             @AuthenticationPrincipal Jwt jwt,

@@ -12,7 +12,9 @@ import org.springframework.data.redis.domain.geo.GeoReference;
 import org.springframework.data.redis.domain.geo.GeoShape;
 import org.springframework.stereotype.Service;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -49,6 +51,17 @@ public class RiderGeoService {
                 new Point(longitude, latitude),
                 riderId.toString()
         );
+    }
+
+    public void upsertLocations(Map<UUID, Point> locations) {
+        if (!enabled || locations == null || locations.isEmpty()) {
+            return;
+        }
+        Map<String, Point> members = new HashMap<>(locations.size());
+        for (Map.Entry<UUID, Point> entry : locations.entrySet()) {
+            members.put(entry.getKey().toString(), entry.getValue());
+        }
+        redisTemplate.opsForGeo().add(geoKey, members);
     }
 
     public void removeRider(UUID riderId) {

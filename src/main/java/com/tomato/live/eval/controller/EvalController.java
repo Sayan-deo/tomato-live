@@ -4,7 +4,7 @@ import com.tomato.live.eval.dto.CreateEvalActorsRequest;
 import com.tomato.live.eval.dto.CreateEvalActorsResponse;
 import com.tomato.live.eval.service.EvalActorProvisioningService;
 import jakarta.validation.Valid;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -14,7 +14,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/eval")
-@ConditionalOnProperty(name = "eval.api.enabled", havingValue = "true")
+@ConditionalOnExpression("${tomato.api.enabled:true} and ${eval.api.enabled:false}")
 public class EvalController {
 
     private final EvalActorProvisioningService provisioningService;

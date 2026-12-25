@@ -57,7 +57,7 @@ public class RiderLocationService {
     ) {
 
         Instant now = Instant.now();
-        Instant recordedAt = request.recordedAt();
+        Instant recordedAt = request.recordedAt() != null ? request.recordedAt() : now;
 
         // Reject timestamps too far in the future.
         if (recordedAt.isAfter(now.plus(MAX_FUTURE_SKEW))) {

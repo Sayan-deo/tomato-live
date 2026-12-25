@@ -12,6 +12,7 @@ public record OrderResponse(
         String status,
         String paymentStatus,
         BigDecimal total,
+        UUID assignedRiderId,
         OffsetDateTime createdAt,
         List<OrderItemResponse> items
 ) {
@@ -43,6 +44,7 @@ public record OrderResponse(
                 order.getStatus().name(),
                 order.getPaymentStatus().name(),
                 order.getTotal(),
+                order.getAssignedRiderId(),
                 order.getCreatedAt(),
                 itemResponses
         );

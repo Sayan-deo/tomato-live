@@ -19,6 +19,7 @@ import com.tomato.live.user.entity.UserRole;
 import com.tomato.live.user.repository.UserRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.data.geo.Point;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -30,7 +31,9 @@ import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -125,15 +128,19 @@ public class EvalActorProvisioningService {
         }
 
         List<RiderActor> riders = new ArrayList<>();
-        for (int i = 0; i < request.riders(); i++) {
+        int riderCount = request.riders();
+        // Keep all provisioned riders strictly ordered nearest-first within ~1.8 km
+        // of the base point (always inside the 5 km dispatch search radius even for 100 riders).
+        double latStep = Math.min(0.0010, 0.015 / Math.max(riderCount, 1));
+        double lngStep = Math.min(0.0008, 0.008 / Math.max(riderCount, 1));
+        for (int i = 0; i < riderCount; i++) {
             String email = "eval-rider-" + batchId + "-" + i + "@tomato.eval";
             User user = userRepository.save(new User(email, passwordHash, UserRole.RIDER));
             userRepository.flush();
 
             UUID riderId = UUID.randomUUID();
-            // Spread riders progressively outward within ~0.1–2.0 km of base point
-            double lat = clampLat(baseLat + 0.0010 * (i + 1));
-            double lng = clampLng(baseLng + offsetForIndex(i, 0.0008));
+            double lat = clampLat(baseLat + latStep * (i + 1));
+            double lng = clampLng(baseLng + offsetForIndex(i, lngStep));
 
             jdbcTemplate.update(
                     """
@@ -163,12 +170,11 @@ public class EvalActorProvisioningService {
         }
 
         if (!riders.isEmpty() && riderGeoService.isEnabled()) {
-            List<RiderActor> ridersToSync = List.copyOf(riders);
-            runAfterCommit(() -> {
-                for (RiderActor rider : ridersToSync) {
-                    riderGeoService.upsertLocation(rider.id(), rider.lat(), rider.lng());
-                }
-            });
+            Map<UUID, Point> geoPoints = new HashMap<>(riders.size());
+            for (RiderActor rider : riders) {
+                geoPoints.put(rider.id(), new Point(rider.lng(), rider.lat()));
+            }
+            runAfterCommit(() -> riderGeoService.upsertLocations(geoPoints));
         }
 
         return new CreateEvalActorsResponse(customers, restaurants, riders);

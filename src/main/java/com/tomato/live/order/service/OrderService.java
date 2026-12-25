@@ -8,12 +8,15 @@ import com.tomato.live.order.repository.OrderRepository;
 
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
@@ -25,15 +28,61 @@ public class OrderService {
     private final OrderRepository orderRepository;
     private final OrderCreationWriter writer;
     private final CustomerRepository customerRepository;
+    private final JdbcTemplate jdbcTemplate;
 
     public OrderService(
             OrderRepository orderRepository,
             OrderCreationWriter writer,
-            CustomerRepository customerRepository
+            CustomerRepository customerRepository,
+            JdbcTemplate jdbcTemplate
     ) {
         this.orderRepository = orderRepository;
         this.writer = writer;
         this.customerRepository = customerRepository;
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    @Transactional(readOnly = true)
+    public OrderResponse getOrder(
+            UUID requesterUserId,
+            Collection<String> roles,
+            UUID orderId
+    ) {
+        Order order = orderRepository.findDetailedById(orderId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Order not found"
+                ));
+
+        boolean isAdmin = roles != null && roles.contains("ROLE_ADMIN");
+        boolean isCustomerOwner = order.getCustomer().getUser().getId().equals(requesterUserId);
+        boolean isRestaurantOwner = order.getRestaurant().getUser().getId().equals(requesterUserId);
+        boolean isAssignedRider = false;
+
+        if (!isAdmin && !isCustomerOwner && !isRestaurantOwner && order.getAssignedRiderId() != null) {
+            Boolean owned = jdbcTemplate.queryForObject(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM riders
+                        WHERE id = ?
+                          AND user_id = ?
+                    )
+                    """,
+                    Boolean.class,
+                    order.getAssignedRiderId(),
+                    requesterUserId
+            );
+            isAssignedRider = Boolean.TRUE.equals(owned);
+        }
+
+        if (!isAdmin && !isCustomerOwner && !isRestaurantOwner && !isAssignedRider) {
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    "You are not authorized to view this order"
+            );
+        }
+
+        return OrderResponse.from(order);
     }
 
     public record ItemInput(UUID menuItemId, int quantity) {

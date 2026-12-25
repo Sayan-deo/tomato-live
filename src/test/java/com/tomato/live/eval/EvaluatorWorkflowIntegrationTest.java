@@ -24,10 +24,19 @@ import tools.jackson.databind.ObjectMapper;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.greaterThan;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -262,37 +271,62 @@ class EvaluatorWorkflowIntegrationTest {
         String restaurantToken = restaurant.path("token").asString();
         String menuItemId = restaurant.path("menu_items").get(0).path("id").asString();
 
-        // 2. Customer creates order with Idempotency-Key
+        // 2. Customer creates order with Idempotency-Key and repeats same key (idempotent)
+        String idempotencyKey = "eval-e2e-" + UUID.randomUUID();
+        String createOrderBody = """
+                {
+                    "restaurantId": "%s",
+                    "deliveryLatitude": 26.9400,
+                    "deliveryLongitude": 75.7950,
+                    "items": [
+                        { "menuItemId": "%s", "quantity": 2 }
+                    ]
+                }
+                """.formatted(restaurantId, menuItemId);
+
         MvcResult orderResult = mockMvc.perform(
                 post("/api/orders")
                         .header("Authorization", "Bearer " + customerToken)
-                        .header("Idempotency-Key", "eval-e2e-" + UUID.randomUUID())
+                        .header("Idempotency-Key", idempotencyKey)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {
-                                    "restaurantId": "%s",
-                                    "deliveryLatitude": 26.9400,
-                                    "deliveryLongitude": 75.7950,
-                                    "items": [
-                                        { "menuItemId": "%s", "quantity": 2 }
-                                    ]
-                                }
-                                """.formatted(restaurantId, menuItemId))
+                        .content(createOrderBody)
         ).andExpect(status().isCreated()).andReturn();
 
         JsonNode orderJson = objectMapper.readTree(orderResult.getResponse().getContentAsString());
         UUID orderId = UUID.fromString(orderJson.path("id").asString());
         String orderTotal = orderJson.path("total").asString();
 
-        // 3. Restaurant cannot accept before payment succeeds -> 409
+        // Repeat same Idempotency-Key -> 200 OK with exact same order ID
         mockMvc.perform(
-                patch("/api/orders/{orderId}/status", orderId)
+                post("/api/orders")
+                        .header("Authorization", "Bearer " + customerToken)
+                        .header("Idempotency-Key", idempotencyKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createOrderBody)
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(orderId.toString()))
+                .andExpect(jsonPath("$.total").value(300.00));
+
+        // Verify GET /api/orders/{id} returns id, status, total for owner
+        mockMvc.perform(
+                get("/api/orders/{orderId}", orderId)
+                        .header("Authorization", "Bearer " + customerToken)
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(orderId.toString()))
+                .andExpect(jsonPath("$.status").value("PLACED"))
+                .andExpect(jsonPath("$.total").value(300.00));
+
+        // 3. Restaurant cannot accept before payment succeeds -> 409 (using POST /api/orders/{id}/status)
+        mockMvc.perform(
+                post("/api/orders/{orderId}/status", orderId)
                         .header("Authorization", "Bearer " + restaurantToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\": \"ACCEPTED\"}")
         ).andExpect(status().isConflict());
 
-        // 4. Send signed payment webhook
+        // 4. Send signed payment webhook (reject bad signature first, then valid, then duplicate)
         String webhookBody = """
                 {
                     "id": "evt_eval_%s",
@@ -305,6 +339,13 @@ class EvaluatorWorkflowIntegrationTest {
                 }
                 """.formatted(UUID.randomUUID(), orderId, orderTotal, UUID.randomUUID());
 
+        mockMvc.perform(
+                post("/api/payments/webhook")
+                        .header("X-Signature", "t=" + Instant.now().getEpochSecond() + ",v1=0000000000000000000000000000000000000000000000000000000000000000")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(webhookBody)
+        ).andExpect(status().isUnauthorized());
+
         String signature = signWebhook(webhookBody, Instant.now().getEpochSecond());
 
         mockMvc.perform(
@@ -316,9 +357,19 @@ class EvaluatorWorkflowIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("processed"));
 
-        // 5. Restaurant marks order ACCEPTED, then READY (writes outbox event)
+        // Duplicate webhook event is idempotent
         mockMvc.perform(
-                patch("/api/orders/{orderId}/status", orderId)
+                post("/api/payments/webhook")
+                        .header("X-Signature", signature)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(webhookBody)
+        )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("duplicate"));
+
+        // 5. Restaurant marks order ACCEPTED, then READY via POST /api/orders/{id}/status
+        mockMvc.perform(
+                post("/api/orders/{orderId}/status", orderId)
                         .header("Authorization", "Bearer " + restaurantToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\": \"ACCEPTED\"}")
@@ -333,7 +384,7 @@ class EvaluatorWorkflowIntegrationTest {
         container.start();
         try {
             mockMvc.perform(
-                    patch("/api/orders/{orderId}/status", orderId)
+                    post("/api/orders/{orderId}/status", orderId)
                             .header("Authorization", "Bearer " + restaurantToken)
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{\"status\": \"READY\"}")
@@ -383,7 +434,7 @@ class EvaluatorWorkflowIntegrationTest {
 
             assertNotNull(winningOfferId, "A provisioned rider should receive a PENDING offer for the READY order");
 
-            // 8. Winning rider accepts offer
+            // 8. Winning rider accepts offer; verify GET /api/orders/{id} shows assignedRiderId
             mockMvc.perform(
                     post("/api/riders/{riderId}/offers/{offerId}/accept", winningRiderId, winningOfferId)
                             .header("Authorization", "Bearer " + winningRiderToken)
@@ -391,6 +442,22 @@ class EvaluatorWorkflowIntegrationTest {
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.status").value("ACCEPTED"))
                     .andExpect(jsonPath("$.deliveryCreated").value(true));
+
+            mockMvc.perform(
+                    get("/api/orders/{orderId}", orderId)
+                            .header("Authorization", "Bearer " + customerToken)
+            )
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.id").value(orderId.toString()))
+                    .andExpect(jsonPath("$.assignedRiderId").value(winningRiderId));
+
+            // Assigned rider can also inspect GET /api/orders/{id}
+            mockMvc.perform(
+                    get("/api/orders/{orderId}", orderId)
+                            .header("Authorization", "Bearer " + winningRiderToken)
+            )
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.id").value(orderId.toString()));
 
             // 9. Rider retrieves assigned delivery via GET /api/riders/{riderId}/deliveries and confirms pickup
             MvcResult deliveriesRes = mockMvc.perform(
@@ -481,6 +548,385 @@ class EvaluatorWorkflowIntegrationTest {
         } finally {
             trackingEmitterRegistry.complete(orderId);
             container.stop();
+        }
+    }
+
+    @Test
+    void enforcesOrderReadAuthorizationPostStatusAndSecurityRejections() throws Exception {
+        // 1. Register & login a real customer via /api/auth
+        String regEmail = "eval-reg-" + UUID.randomUUID().toString().substring(0, 8) + "@example.com";
+        mockMvc.perform(
+                post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "fullName": "Auth Flow Customer",
+                                    "email": "%s",
+                                    "phone": "+919999888877",
+                                    "password": "Password#2026"
+                                }
+                                """.formatted(regEmail))
+        ).andExpect(status().isCreated());
+
+        MvcResult loginRes = mockMvc.perform(
+                post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "email": "%s",
+                                    "password": "Password#2026"
+                                }
+                                """.formatted(regEmail))
+        ).andExpect(status().isOk()).andReturn();
+        String registeredCustomerToken = objectMapper.readTree(
+                loginRes.getResponse().getContentAsString()
+        ).path("accessToken").asString();
+        assertNotNull(registeredCustomerToken);
+
+        // 2. Provision actors (2 customers, 1 restaurant, 2 riders)
+        MvcResult provision = mockMvc.perform(
+                post("/api/eval/actors")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "riders": 2,
+                                    "restaurants": 1,
+                                    "customers": 2,
+                                    "near": { "lat": 26.9124, "lng": 75.7873 },
+                                    "rider_capacity": 2
+                                }
+                                """)
+        ).andExpect(status().isCreated()).andReturn();
+
+        JsonNode actors = objectMapper.readTree(provision.getResponse().getContentAsString());
+        String ownerCustomerToken = actors.path("customers").get(0).path("token").asString();
+        String otherCustomerToken = actors.path("customers").get(1).path("token").asString();
+        String restaurantId = actors.path("restaurants").get(0).path("id").asString();
+        String restaurantToken = actors.path("restaurants").get(0).path("token").asString();
+        String menuItemId = actors.path("restaurants").get(0).path("menu_items").get(0).path("id").asString();
+        String rider0Id = actors.path("riders").get(0).path("id").asString();
+        String rider0Token = actors.path("riders").get(0).path("token").asString();
+        String rider1Token = actors.path("riders").get(1).path("token").asString();
+
+        // 3. Create order with snake_case aliases as well
+        MvcResult orderRes = mockMvc.perform(
+                post("/api/orders")
+                        .header("Authorization", "Bearer " + ownerCustomerToken)
+                        .header("Idempotency-Key", "eval-sec-" + UUID.randomUUID())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "restaurant_id": "%s",
+                                    "delivery_latitude": 26.9200,
+                                    "delivery_longitude": 75.7900,
+                                    "items": [{ "menu_item_id": "%s", "quantity": 1 }]
+                                }
+                                """.formatted(restaurantId, menuItemId))
+        ).andExpect(status().isCreated()).andReturn();
+
+        UUID orderId = UUID.fromString(
+                objectMapper.readTree(orderRes.getResponse().getContentAsString()).path("id").asString()
+        );
+
+        // 4. GET /api/orders/{id}: anonymous -> 401, other customer -> 403, unassigned rider -> 403, owner & restaurant -> 200
+        mockMvc.perform(get("/api/orders/{orderId}", orderId))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(
+                get("/api/orders/{orderId}", orderId)
+                        .header("Authorization", "Bearer " + otherCustomerToken)
+        ).andExpect(status().isForbidden());
+
+        mockMvc.perform(
+                get("/api/orders/{orderId}", orderId)
+                        .header("Authorization", "Bearer " + rider0Token)
+        ).andExpect(status().isForbidden());
+
+        mockMvc.perform(
+                get("/api/orders/{orderId}", orderId)
+                        .header("Authorization", "Bearer " + ownerCustomerToken)
+        ).andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(orderId.toString()))
+                .andExpect(jsonPath("$.status").value("PLACED"))
+                .andExpect(jsonPath("$.total").value(150.00));
+
+        mockMvc.perform(
+                get("/api/orders/{orderId}", orderId)
+                        .header("Authorization", "Bearer " + restaurantToken)
+        ).andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(orderId.toString()));
+
+        // 5. Rider location update works with lat/lng aliases and omitted recordedAt
+        Thread.sleep(5);
+        mockMvc.perform(
+                post("/api/riders/{riderId}/location", rider0Id)
+                        .header("Authorization", "Bearer " + rider0Token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                { "lat": 26.9126, "lng": 75.7875 }
+                                """)
+        ).andExpect(status().isOk());
+
+        // 6. Expired offer acceptance rejected with 409 Conflict; another rider attempting acceptance rejected with 403
+        UUID expiredOfferId = UUID.randomUUID();
+        jdbcTemplate.update(
+                "UPDATE riders SET current_load = 1 WHERE id = ?",
+                UUID.fromString(rider0Id)
+        );
+        jdbcTemplate.update(
+                """
+                INSERT INTO rider_offers (id, order_id, rider_id, status, expires_at)
+                VALUES (?, ?, ?, 'PENDING', ?)
+                """,
+                expiredOfferId,
+                orderId,
+                UUID.fromString(rider0Id),
+                Timestamp.from(Instant.now().minusSeconds(5))
+        );
+
+        mockMvc.perform(
+                post("/api/riders/{riderId}/offers/{offerId}/accept", rider0Id, expiredOfferId)
+                        .header("Authorization", "Bearer " + rider1Token)
+        ).andExpect(status().isForbidden());
+
+        mockMvc.perform(
+                post("/api/riders/{riderId}/offers/{offerId}/accept", rider0Id, expiredOfferId)
+                        .header("Authorization", "Bearer " + rider0Token)
+        )
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value("EXPIRED"))
+                .andExpect(jsonPath("$.capacityReleased").value(true));
+    }
+
+    @Test
+    void dispatches300OrdersAcross100RidersWithinTwoMinutesWithoutViolations() throws Exception {
+        assumeTrue(
+                rabbitTestsEnabled && riderGeoService.isEnabled(),
+                "PostgreSQL + Redis GEO + RabbitMQ required for 100-rider / 300-order concurrency test"
+        );
+
+        long startNanos = System.nanoTime();
+
+        // Provision 100 riders (capacity 3 = 300 slots), 5 restaurants, 20 customers via POST /api/eval/actors
+        MvcResult provisionResult = mockMvc.perform(
+                post("/api/eval/actors")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "riders": 100,
+                                    "restaurants": 5,
+                                    "customers": 20,
+                                    "near": { "lat": 26.9124, "lng": 75.7873 },
+                                    "rider_capacity": 3
+                                }
+                                """)
+        )
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.riders.length()").value(100))
+                .andReturn();
+
+        JsonNode actors = objectMapper.readTree(provisionResult.getResponse().getContentAsString());
+        JsonNode customers = actors.path("customers");
+        JsonNode restaurants = actors.path("restaurants");
+        JsonNode riders = actors.path("riders");
+
+        // Verify ALL 100 provisioned riders are within 5 km of base coordinates
+        for (int i = 0; i < riders.size(); i++) {
+            double rLat = riders.get(i).path("lat").asDouble();
+            double rLng = riders.get(i).path("lng").asDouble();
+            assertTrue(Math.abs(rLat - 26.9124) < 0.02, "Rider " + i + " latitude too far from base");
+            assertTrue(Math.abs(rLng - 75.7873) < 0.02, "Rider " + i + " longitude too far from base");
+        }
+
+        final int totalOrders = 300;
+        final String batchPrefix = "eval300-" + UUID.randomUUID().toString().substring(0, 8) + "-";
+        Set<UUID> createdOrderIds = ConcurrentHashMap.newKeySet();
+
+        MessageListenerContainer container =
+                listenerRegistry.getListenerContainer("orderReadyListener");
+        assertNotNull(container);
+
+        ExecutorService pool = Executors.newFixedThreadPool(16);
+        container.start();
+        try {
+            // Create, pay, accept, and mark READY 300 orders concurrently
+            List<Future<?>> orderFutures = new ArrayList<>(totalOrders);
+            for (int i = 0; i < totalOrders; i++) {
+                final int idx = i;
+                orderFutures.add(pool.submit(() -> {
+                    try {
+                        String customerToken = customers.get(idx % customers.size()).path("token").asString();
+                        JsonNode restaurant = restaurants.get(idx % restaurants.size());
+                        String restaurantId = restaurant.path("id").asString();
+                        String restaurantToken = restaurant.path("token").asString();
+                        String menuItemId = restaurant.path("menu_items").get(0).path("id").asString();
+
+                        MvcResult orderRes = mockMvc.perform(
+                                post("/api/orders")
+                                        .header("Authorization", "Bearer " + customerToken)
+                                        .header("Idempotency-Key", batchPrefix + idx)
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content("""
+                                                {
+                                                    "restaurantId": "%s",
+                                                    "deliveryLatitude": 26.9250,
+                                                    "deliveryLongitude": 75.7920,
+                                                    "items": [{ "menuItemId": "%s", "quantity": 1 }]
+                                                }
+                                                """.formatted(restaurantId, menuItemId))
+                        ).andExpect(status().isCreated()).andReturn();
+
+                        JsonNode orderNode = objectMapper.readTree(orderRes.getResponse().getContentAsString());
+                        UUID orderId = UUID.fromString(orderNode.path("id").asString());
+                        String total = orderNode.path("total").asString();
+
+                        String whBody = """
+                                {"id":"evt_300_%d_%s","type":"payment.succeeded","data":{"order_id":"%s","amount":%s}}
+                                """.formatted(idx, UUID.randomUUID(), orderId, total).trim();
+                        String sig = signWebhook(whBody, Instant.now().getEpochSecond());
+
+                        mockMvc.perform(
+                                post("/api/payments/webhook")
+                                        .header("X-Signature", sig)
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content(whBody)
+                        ).andExpect(status().isOk());
+
+                        mockMvc.perform(
+                                post("/api/orders/{orderId}/status", orderId)
+                                        .header("Authorization", "Bearer " + restaurantToken)
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content("{\"status\": \"ACCEPTED\"}")
+                        ).andExpect(status().isOk());
+
+                        mockMvc.perform(
+                                post("/api/orders/{orderId}/status", orderId)
+                                        .header("Authorization", "Bearer " + restaurantToken)
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content("{\"status\": \"READY\"}")
+                        ).andExpect(status().isOk());
+
+                        createdOrderIds.add(orderId);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }));
+            }
+
+            for (Future<?> f : orderFutures) {
+                f.get(90, TimeUnit.SECONDS);
+            }
+            assertEquals(totalOrders, createdOrderIds.size());
+
+            // Drain all 300 outbox batches into RabbitMQ
+            for (int b = 0; b < 20; b++) {
+                outboxPublisher.publishPendingEvents();
+                Integer remaining = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM outbox_events WHERE published_at IS NULL",
+                        Integer.class
+                );
+                if (remaining == null || remaining == 0) {
+                    break;
+                }
+            }
+
+            // Wait until all 300 orders have a PENDING offer created by RabbitMQ workers
+            long offerDeadline = System.currentTimeMillis() + 60_000;
+            int offeredCount = 0;
+            while (System.currentTimeMillis() < offerDeadline) {
+                Integer pending = jdbcTemplate.queryForObject(
+                        """
+                        SELECT COUNT(*)
+                        FROM rider_offers
+                        WHERE status = 'PENDING'
+                          AND order_id IN (SELECT id FROM orders WHERE idempotency_key LIKE ?)
+                        """,
+                        Integer.class,
+                        batchPrefix + "%"
+                );
+                offeredCount = pending != null ? pending : 0;
+                if (offeredCount >= totalOrders) {
+                    break;
+                }
+                Thread.sleep(200);
+            }
+            assertEquals(totalOrders, offeredCount, "All 300 orders must receive a dispatched PENDING offer");
+
+            // Concurrently accept all pending offers across the 100 riders via HTTP API
+            List<Future<?>> acceptFutures = new ArrayList<>(riders.size());
+            for (int r = 0; r < riders.size(); r++) {
+                final String riderId = riders.get(r).path("id").asString();
+                final String riderToken = riders.get(r).path("token").asString();
+                acceptFutures.add(pool.submit(() -> {
+                    try {
+                        MvcResult offersRes = mockMvc.perform(
+                                get("/api/riders/{riderId}/offers", riderId)
+                                        .header("Authorization", "Bearer " + riderToken)
+                        ).andExpect(status().isOk()).andReturn();
+
+                        JsonNode offerNodes = objectMapper.readTree(
+                                offersRes.getResponse().getContentAsString()
+                        ).path("offers");
+
+                        for (JsonNode offer : offerNodes) {
+                            String offerId = offer.path("offer_id").asString();
+                            mockMvc.perform(
+                                    post("/api/riders/{riderId}/offers/{offerId}/accept", riderId, offerId)
+                                            .header("Authorization", "Bearer " + riderToken)
+                            ).andExpect(status().isOk());
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }));
+            }
+
+            for (Future<?> f : acceptFutures) {
+                f.get(60, TimeUnit.SECONDS);
+            }
+
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertTrue(elapsedMs < 120_000, "300-order / 100-rider run exceeded 2 minutes: " + elapsedMs + " ms");
+
+            // Verify ALL concurrency invariants directly in PostgreSQL
+            Integer assignedOrders = jdbcTemplate.queryForObject(
+                    """
+                    SELECT COUNT(*)
+                    FROM orders
+                    WHERE idempotency_key LIKE ?
+                      AND assigned_rider_id IS NOT NULL
+                    """,
+                    Integer.class,
+                    batchPrefix + "%"
+            );
+            Integer duplicateDeliveries = jdbcTemplate.queryForObject(
+                    """
+                    SELECT COUNT(*) FROM (
+                        SELECT order_id FROM deliveries GROUP BY order_id HAVING COUNT(*) > 1
+                    ) dup
+                    """,
+                    Integer.class
+            );
+            Integer duplicateAcceptedOffers = jdbcTemplate.queryForObject(
+                    """
+                    SELECT COUNT(*) FROM (
+                        SELECT order_id FROM rider_offers WHERE status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1
+                    ) dup
+                    """,
+                    Integer.class
+            );
+            Integer capacityViolations = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM riders WHERE current_load > capacity OR current_load < 0",
+                    Integer.class
+            );
+
+            assertEquals(totalOrders, assignedOrders, "All 300 orders must be assigned");
+            assertEquals(0, duplicateDeliveries, "Zero duplicate deliveries allowed");
+            assertEquals(0, duplicateAcceptedOffers, "Zero duplicate accepted offers allowed");
+            assertEquals(0, capacityViolations, "Zero rider capacity violations allowed");
+        } finally {
+            container.stop();
+            pool.shutdownNow();
         }
     }
 
