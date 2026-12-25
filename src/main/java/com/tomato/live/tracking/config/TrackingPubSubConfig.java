@@ -35,6 +35,9 @@ public class TrackingPubSubConfig {
     ) {
         RedisMessageListenerContainer container = new RedisMessageListenerContainer();
         container.setConnectionFactory(connectionFactory);
+        // Start Redis Pub/Sub before Tomcat binds its HTTP port (WebServerStartStopLifecycle
+        // uses Integer.MAX_VALUE - 1) so /actuator/health does not serve 503 during cold start.
+        container.setPhase(0);
 
         MessageListener listener = (message, pattern) -> {
             String rawOrderId = new String(message.getBody(), StandardCharsets.UTF_8).trim();
